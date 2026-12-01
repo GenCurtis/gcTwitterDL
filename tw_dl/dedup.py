@@ -107,13 +107,14 @@ class DedupIndex:
 
     PERSIST_INTERVAL = 5.0
 
-    def __init__(self, root, alias, user):
+    def __init__(self, root, alias, user, batch_mode=False):
         self.root = root
         self.alias = alias or {}
         self.user = user
         self.path = os.path.join(root, '_dedup_index.json')
         self._dirty = False
-        self._last_persist = None   # None = 本实例尚未写过盘 → 第一次改动立即落盘
+        # 单步模式(batch_mode=False)首次改动立即落盘;批量会话模式(sync_down 整轮复用,退出必 flush)按周期合并落盘
+        self._last_persist = time.monotonic() if batch_mode else None
         self._sizes = None          # {字节数: {(user, file)}}:本人 + 同组成员目录里的媒体文件,首次判定时才扫
         self._md5_cache = {}        # (user, file) → md5,兜底核对时算过的不重复算
         self._ledgers = {}          # user → 原始指纹账本(重新编码过的文件按原始指纹参与判定)
@@ -121,6 +122,31 @@ class DedupIndex:
         self._base_snap = _snapshot_pairs(self.index)
         if not self.index:
             self._build_from_disk()
+
+    def for_user(self, user, alias=None):
+        """单轮批量同步(sync)内切换当前服务用户,复用已加载的全局哈希索引与账本缓存。"""
+        if alias is not None:
+            self.alias = alias
+        if self.user != user:
+            self.user = user
+            self._sizes = None
+        return self
+
+    def on_user_renamed(self, old, new):
+        """同步途中账号自动改名迁移时,同步刷新内存索引与基准快照。"""
+        for entries in self.index.values():
+            if isinstance(entries, list):
+                for m in entries:
+                    if isinstance(m, dict) and m.get('user') == old:
+                        m['user'] = new
+        for pairs in self._base_snap.values():
+            swapped = [p for p in pairs if p[0] == old]
+            for p in swapped:
+                pairs.discard(p)
+                pairs.add((new, p[1]))
+        if old in self._ledgers:
+            self._ledgers[new] = self._ledgers.pop(old)
+        self._sizes = None
 
     def _ledger(self, user):
         if user not in self._ledgers:
@@ -300,6 +326,32 @@ class DedupIndex:
             self._touch()
         self._forget(size, self.user, base)     # 调用方随后会删掉这个新文件
         return 'drop'
+
+
+class DedupSession:
+    """sync() 批量运行期间的惰性去重索引会话:
+    首个实际进入下载流程的用户触发 1 次磁盘加载,后续用户直接复用内存态索引并在整轮结束时统一 flush(),
+    将 N 个活跃用户的 2N 次大 JSON 读取 + N 次全量序列化重写收敛为 <=2 次读取 + 1 次落盘;
+    若整轮全部无新帖跳过(或测试中 mock 了 main),则零磁盘 I/O。"""
+
+    def __init__(self, root):
+        self.root = root
+        self._index = None
+
+    def for_user(self, user, alias=None):
+        if self._index is None:
+            self._index = DedupIndex(self.root, alias or {}, user, batch_mode=True)
+        else:
+            self._index.for_user(user, alias)
+        return self._index
+
+    def on_user_renamed(self, old, new):
+        if self._index is not None:
+            self._index.on_user_renamed(old, new)
+
+    def flush(self):
+        if self._index is not None:
+            self._index.flush()
 
 
 def prune_index(root, removed):

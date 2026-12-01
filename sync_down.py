@@ -44,7 +44,7 @@ from tw_dl import state as tw_state
 from tw_dl.progress import RunEvent, UserEvent
 from tw_dl.sync_report import ReportCollector, SyncReport, UserOutcome
 from tw_dl import originals
-from tw_dl.dedup import prune_index, reconcile_index, is_media_file, file_md5
+from tw_dl.dedup import DedupSession, prune_index, reconcile_index, is_media_file, file_md5
 from tw_dl.filters import FilterRules, FILTERED_DIRNAME, REPLY_MODES, reason_label, rules_from_config
 from tw_dl import library
 from tw_dl.downloader import download_many
@@ -504,6 +504,7 @@ def sync(users=None, force=False):
     _print_alias_candidates()  # 换号/同人识别:仅提示,人工用 alias 命令确认
 
     api = TwitterAPI(config.cookie, config.proxies)
+    dedup_session = DedupSession(config.save_path) if config.content_dedup else None
     state = load_state()
     # limit:每文件一条 MediaEvent,长跑会累积到每次运行的文件数;限流只保留最近 N 条,
     # 汇总靠 SyncReport 的计数器而非事件列表,截断不影响统计准确性
@@ -613,15 +614,19 @@ def sync(users=None, force=False):
             current = (profile or {}).get('screen_name')
             if current and current.lower() != user.lower():
                 # 账号改了 ID:rest_id 没变,追踪不受影响;按设置决定本地要不要跟着改名
+                old_name = user
                 renamed = _on_handle_changed(state, user, current)
                 if renamed != user:
+                    if dedup_session is not None:
+                        dedup_session.on_user_renamed(old_name, renamed)
                     done.add(renamed)
                     users[idx] = user = renamed
             elif not had_rest_id:
                 # 冷启动:这个数字 ID 是不是早就登记在另一个名字下(账号改了 ID,被按新 ID 又加了一遍)
                 prior = _rest_id_owner(state, rest_id, exclude=user)
                 if prior:
-                    _adopt_prior_identity(state, prior, user)
+                    if _adopt_prior_identity(state, prior, user) and dedup_session is not None:
+                        dedup_session.on_user_renamed(prior, user)
                     # 旧名字已经并进来了:它若还排在本轮名单后面,不要再按用户名查一遍
                     # (那只会白花 1 次调用,并给一个已经不存在的名字留下「不存在」的登记)
                     done.add(prior)
@@ -643,7 +648,8 @@ def sync(users=None, force=False):
             # complete 缺失(旧状态文件)= 视为完整,否则升级瞬间 155 个用户会集体重扫、烧穿配额。
             # 只有显式 complete=False 才代表「上次没拉到时间线尽头」——那是进程被杀/窗口被关/断网。
             incomplete = entry.get('complete') is False
-            if prev is not None and latest is not None and latest <= prev and not incomplete:
+            retry_since = entry.get('retry_since')
+            if prev is not None and latest is not None and latest <= prev and not incomplete and not retry_since:
                 # ID 单调递增:latest <= prev 说明用户删了媒体帖且无新帖(或 ID 回退),
                 # 判定无变化——「删一条发一条」时最新 ID 必然 > prev,仍会触发
                 print(f'{user}: 无新媒体推文(latest_id={latest}),跳过')
@@ -657,6 +663,8 @@ def sync(users=None, force=False):
                 # rescan=True 会让 main.py 从 1990 起全量重扫,靠下载缓存避免重复下载。
                 print(f'{user}: 上次拉取未完成(complete=False),重扫补齐历史缺口')
                 rescan = True
+            elif retry_since:
+                print(f'{user}: 上次存在单文件瞬时下载失败,本次有界回溯至 {retry_since} 自动补拉(已有文件走缓存跳过)')
 
             if latest is None:
                 print(f'{user}: 侦测器解析不出最新媒体 ID,仍按新增用户执行一次全量拉取')
@@ -680,6 +688,15 @@ def sync(users=None, force=False):
             save_state(state)
             ui = User_info(user)
             ui.rescan = rescan    # 上次中断 → 忽略本地最新文件日期,从 1990 全量重扫
+            if retry_since and not rescan:
+                try:
+                    ui.retry_since_stamp = time2stamp(retry_since)
+                except ValueError:
+                    ui.rescan = rescan = True
+            if hasattr(api, 'ensure_async_client'):
+                ui.shared_api = api
+            if dedup_session is not None:
+                ui.shared_dedup = dedup_session
             ui.on_event = collector      # 事件缝:main.py 内部的下载/用户事件汇入本次运行的 sink
             try:
                 ok = main(ui)
@@ -688,17 +705,23 @@ def sync(users=None, force=False):
                 ok = False
                 ui.last_error = 'error'
                 _event(collector, UserEvent(screen_name=user, status='error', detail=str(e)))
+            after_pull = _api_calls(api)
+            if after_pull is not None:
+                calls_before_user = after_pull
             report.stats.merge(ui.stats)   # 拉取阶段的配额与下载数
-            # 注意 merge 会把 ui.stats.api_calls 也加进来,而侦测阶段的调用已在上面
-            # 单独计入 report.stats.api_calls —— 两者来源不同(各自的 api 对象),不重复。
-            # main() 内部已把 api.call_count 写进 ui.stats,覆盖了它原先的散点累加
             if ok:
                 # 完整完成才更新状态;失败(配额/中断)不记,下次重试。
-                # latest 解析不出来时不写 latest_media_id:下次 sync 仍会重新侦测,
-                # 而不是拿 None 当基线、之后永远不再检查这个用户
+                # 若存在单文件瞬时下载失败(transient_failures > 0,已排除 404/403/410 永久失效):
+                # 保持旧 latest_media_id 并记录最早失败日 retry_since,使下轮自动有界回溯补拉而不漏文件。
+                has_transient = getattr(ui, 'transient_failures', 0) > 0
                 new_entry = {'rest_id': rest_id,
                              'checked_at': time.strftime('%Y-%m-%d %H:%M:%S')}
-                if latest is not None:
+                if has_transient:
+                    if prev is not None:
+                        new_entry['latest_media_id'] = prev
+                    cands = [d for d in (retry_since, getattr(ui, 'retry_since', None)) if isinstance(d, str) and d]
+                    new_entry['retry_since'] = min(cands) if cands else '1990-10-04'
+                elif latest is not None:
                     new_entry['latest_media_id'] = latest
                 if name:
                     new_entry['name'] = name  # main.py 全量模式读此字段可省 UserByScreenName
@@ -714,16 +737,25 @@ def sync(users=None, force=False):
                 state[user] = new_entry
                 save_state(state)
                 report.pulled.append(user)
-                # 无论是否拿到基线都发一条终态事件(带配额/下载数),
-                # 否则「成功拉取但未建基线」的用户在事件流与 outcomes 里都会缺一条
-                _event(collector, UserEvent(
-                    screen_name=user, status='done',
-                    detail=('已建基线' if latest is not None
-                            else '已拉取但侦测器给不出媒体 ID,未记录基线'),
-                    api_calls=ui.stats.api_calls, downloaded=ui.stats.downloaded,
-                    elapsed=round(ui.stats.elapsed, 2)))
-                if latest is not None:
-                    report.baselined.append(user)   # 状态真正前进(拿到基线)
+                if has_transient:
+                    print(f'{user}: 时间线已扫完,但有 {ui.transient_failures} 个文件瞬时下载失败 —— '
+                          f'暂不推进基线(记录 retry_since={new_entry["retry_since"]}),下次 sync 自动补下')
+                    _event(collector, UserEvent(
+                        screen_name=user, status='done',
+                        detail=f'{ui.transient_failures} 个文件瞬时下载失败,保留基线待下次自动补拉',
+                        api_calls=ui.stats.api_calls, downloaded=ui.stats.downloaded,
+                        elapsed=round(ui.stats.elapsed, 2)))
+                else:
+                    # 无论是否拿到基线都发一条终态事件(带配额/下载数),
+                    # 否则「成功拉取但未建基线」的用户在事件流与 outcomes 里都会缺一条
+                    _event(collector, UserEvent(
+                        screen_name=user, status='done',
+                        detail=('已建基线' if latest is not None
+                                else '已拉取但侦测器给不出媒体 ID,未记录基线'),
+                        api_calls=ui.stats.api_calls, downloaded=ui.stats.downloaded,
+                        elapsed=round(ui.stats.elapsed, 2)))
+                    if latest is not None:
+                        report.baselined.append(user)   # 状态真正前进(拿到基线)
             else:
                 reason = ui.last_error or 'unknown'
                 if ui.stats.downloaded == 0:
@@ -749,6 +781,11 @@ def sync(users=None, force=False):
                                            detail='拉取未完成,下次重试',
                                            api_calls=ui.stats.api_calls))
     finally:
+        if dedup_session is not None:
+            try:
+                dedup_session.flush()
+            except OSError as e:
+                logger.warning(f'去重索引写盘失败(本次新文件暂不参与去重): {e}')
         api.close()
         if profile_dirty:
             save_state(state)   # 资料类更新攒到这里一次写盘(中途的各个 save_state 也会顺带带上)

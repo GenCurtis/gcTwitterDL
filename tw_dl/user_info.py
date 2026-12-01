@@ -19,6 +19,10 @@ class User_info():
         self.rescan = False     #强制全量重扫(忽略本地最新文件日期,从 1990 起)——用于补齐中断留下的历史缺口
         self.rescan_since = None  #重扫的起点(毫秒时间戳);None = 从 1990 起。只为修坏文件而重扫时设它,不必翻完整条时间线
         self.transient_failures = 0  #本次下载失败里「不是资源没了」的个数(网络/服务端问题;404/403 这类不算)
+        self.retry_since = None      #本次瞬时下载失败媒体的最早日期('YYYY-MM-DD'),供下轮自动有界回溯补拉
+        self.retry_since_stamp = None  #调用方(sync_down)传入的瞬时失败回溯起点(毫秒时间戳)
+        self.shared_api = None       #单轮批量 sync 复用的 TwitterAPI 连接池(None = main 内部自建自销)
+        self.shared_dedup = None     #单轮批量 sync 复用的去重索引会话(None = main 内部自建自销)
 
         # 解析状态:曾是 main.py 的模块全局,多用户并发时会互相污染 → 收到每次运行的上下文对象上
         self.start_label = True  #是否仍在目标时间范围内

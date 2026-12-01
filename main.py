@@ -396,7 +396,13 @@ def download_control(_user_info, api, csv_file, md_file, cache_data, redo=None):
 
     async def _main():
         api.ensure_async_client()   # 循环内创建,循环内关闭
-        dedup = DedupIndex(config.save_path, config.alias, _user_info.screen_name) if config.content_dedup else None
+        shared_dedup = getattr(_user_info, 'shared_dedup', None)
+        owns_dedup = shared_dedup is None
+        if config.content_dedup:
+            dedup = (DedupIndex(config.save_path, config.alias, _user_info.screen_name)
+                     if owns_dedup else shared_dedup.for_user(_user_info.screen_name, config.alias))
+        else:
+            dedup = None
         try:
             prev_cursor = None
             first = True
@@ -445,8 +451,16 @@ def download_control(_user_info, api, csv_file, md_file, cache_data, redo=None):
                 failed = await download_many(api, jobs, config.max_concurrent_requests,
                                              pre_hook=md_pre_hook, post_hook=csv_post_hook, dedup=dedup,
                                              on_progress=on_media_progress)
-                _user_info.transient_failures += sum(1 for _, _, err in failed
-                                                     if not getattr(err, 'permanent', False))
+                day_by_file = {
+                    j[1]: j[3][1][:10] for j in jobs
+                    if len(j) >= 4 and j[3] and len(j[3]) >= 2 and isinstance(j[3][1], str) and len(j[3][1]) >= 10
+                }
+                for _f_url, f_name, err in failed:
+                    if not getattr(err, 'permanent', False):
+                        _user_info.transient_failures += 1
+                        day = day_by_file.get(f_name)
+                        if day and (_user_info.retry_since is None or day < _user_info.retry_since):
+                            _user_info.retry_since = day
                 _user_info.count += len(photo_lst)      # 更新计数
             return True
         finally:
@@ -455,9 +469,9 @@ def download_control(_user_info, api, csv_file, md_file, cache_data, redo=None):
                     cache_data.flush()  # 下载缓存落盘已节流,结束时统一刷盘消除 O(N^2) 重写
                 except OSError as e:
                     logger.warning(f'下载缓存写盘失败: {e}')
-            if dedup:
+            if dedup and owns_dedup:
                 try:
-                    dedup.flush()   # 索引落盘是节流的,结束时把攒下的登记写盘
+                    dedup.flush()   # 单步模式结束时刷盘;批量 sync 模式由外层会话统一收尾刷盘
                 except OSError as e:
                     logger.warning(f'去重索引写盘失败(本次新文件暂不参与去重): {e}')
             await api.aclose()
@@ -513,9 +527,9 @@ def _reset_run_state(ui):
     ui.last_error = None        # 上轮失败原因必须清掉,否则 sync_down 会误判为本次失败
     ui.complete = False         # 本次是否拉到了时间线尽头
     ui.transient_failures = 0   # 本次「还值得再试」的下载失败数
-    # rescan 刻意不复位:它由调用方(sync_down)为「补齐历史缺口」而设,必须能跨 _reset_run_state 存活。
-    # 代价:复用同一个 User_info 跑第二轮时,rescan 会继续生效。生产调用方全部每次新建对象
-    # (sync_down / main.__main__ / text_down),所以现实中不会泄漏;真要复用应先手动 ui.rescan = False。
+    ui.retry_since = None       # 本次瞬时失败媒体的最早日期(输出态,每轮复位)
+    # rescan / rescan_since / retry_since_stamp / shared_api / shared_dedup 刻意不复位:
+    # 它们由调用方(sync_down)按运行会话传入,必须跨 _reset_run_state 存活。
     ui.stats.reset()            # 计数与计时
 
 
@@ -526,13 +540,21 @@ def main(_user_info):
     # 未来的并行调度)完全可能复用同一个对象。不复位的后果是静默的:
     # first_page 残留 False 会让第二轮走「非首页」分支,直接下载 0 个文件。
     _reset_run_state(_user_info)
-    api = TwitterAPI(config.cookie, config.proxies)
+    shared_api = getattr(_user_info, 'shared_api', None)
+    owns_api = shared_api is None
+    api = TwitterAPI(config.cookie, config.proxies) if owns_api else shared_api
+    calls_at_entry = getattr(api, 'call_count', None)
+
+    def _sync_api_calls():
+        cur_calls = getattr(api, 'call_count', None)
+        if cur_calls is not None and calls_at_entry is not None:
+            _user_info.stats.api_calls = cur_calls - calls_at_entry
 
     def done(ok, status=None):
         """收尾:盖时间戳 + 发终态事件(所有 return 路径共用,保证 finished_at 一定被写入)。
         ok=True → 'done';封号/注销直接传 status;失败时用 last_error 细分原因。"""
-        # 以 API 对象的权威计数为准;替身(测试 FakeAPI)没有该属性时保留已有累加值
-        _user_info.stats.api_calls = getattr(api, 'call_count', _user_info.stats.api_calls)
+        # 以 API 对象的权威计数差值为准(兼容单步自建 api 与批量共享 api);测试替身无 call_count 时保留已有累加值
+        _sync_api_calls()
         _user_info.stats.finished_at = time.time()
         if not status:
             # ok 为 False 且没有指定 status 时按 last_error 细分;
@@ -616,9 +638,12 @@ def main(_user_info):
             # 注意:必须显式赋值 backup_stamp,不能靠「跳过这一段」——
             # config 是单例,start_stamp 会被上一个用户改写,跳过就等于继承别人的起点。
             # rescan_since:只为修坏文件而重扫时,调用方给出「翻到哪一天就够了」(见 library.RedoPlan.since)
-            effective_start = ((_user_info.rescan_since or backup_stamp) if _user_info.rescan
-                               else _autosync_start_stamp(_user_info.save_path,
-                                                          backup_stamp))
+            if _user_info.rescan:
+                effective_start = _user_info.rescan_since or backup_stamp
+            else:
+                effective_start = _autosync_start_stamp(_user_info.save_path, backup_stamp)
+                if getattr(_user_info, 'retry_since_stamp', None) is not None:
+                    effective_start = min(effective_start, _user_info.retry_since_stamp)
             config.bind_thread_start_stamp(effective_start)
 
         ok = download_control(_user_info, api, csv_file, md_file, cache_data, redo)
@@ -643,7 +668,7 @@ def main(_user_info):
         return done(ok)
     except Exception as e:
         # 崩溃也要有终态事件:否则界面只看到 start 然后永远沉默,分不清「崩了」还是「还在跑」
-        _user_info.stats.api_calls = getattr(api, 'call_count', _user_info.stats.api_calls)
+        _sync_api_calls()
         _user_info.stats.finished_at = time.time()
         emit(_user_info, UserEvent(screen_name=_user_info.screen_name, status='aborted',
                                    detail=f'{type(e).__name__}: {e}',
@@ -652,7 +677,8 @@ def main(_user_info):
                                    elapsed=round(_user_info.stats.elapsed, 2)))
         raise
     finally:
-        api.close()
+        if owns_api:
+            api.close()
 
 
 if __name__ == '__main__':

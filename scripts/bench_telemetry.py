@@ -229,6 +229,137 @@ def bench_multiprocess_contention():
         }
 
 
+def bench_batch_sync_session_reuse(n_index=10000, n_users=20):
+    import builtins
+    import io
+    from contextlib import redirect_stdout
+    import main as main_mod
+    import sync_down
+
+    jpeg = b'\xff\xd8\xff\xe0\x00\x10JFIF\x00\x01\x01\x00\x00\x01\x00\x01\x00\x00payload\xff\xd9'
+    with tempfile.TemporaryDirectory(prefix='gctw_bench_batch_') as tmp:
+        save_dir = os.path.join(tmp, 'downloads')
+        os.makedirs(save_dir)
+        users = [f'u{i:02d}' for i in range(n_users)]
+        users_path = os.path.join(tmp, 'users.json')
+        with open(users_path, 'w', encoding='utf-8') as f:
+            json.dump({'user_lst': users, 'alias': {}}, f)
+
+        seed = {f'{k:032x}': [{'user': f'arch_{k % 100}', 'file': f'2024-01-01 00-00-{k}-img0.jpg'}]
+                for k in range(1, n_index + 1)}
+        with open(os.path.join(save_dir, '_dedup_index.json'), 'w', encoding='utf-8') as f:
+            json.dump(seed, f)
+        st = {u: {'rest_id': str(3000 + i), 'name': u, 'latest_media_id': 500, 'complete': True}
+              for i, u in enumerate(users)}
+        with open(os.path.join(save_dir, '_sync_state.json'), 'w', encoding='utf-8') as f:
+            json.dump(st, f)
+
+        cfg = sync_down.config
+        saved_attrs = {
+            k: getattr(cfg, k) for k in (
+                'save_path', 'cookie', 'proxies', 'users_path', 'users_raw', 'user_lst', 'alias',
+                '_users_ok', '_users_sig', 'has_retweet', 'has_highlights', 'has_likes',
+                'has_video', 'down_log', 'md_output', 'content_dedup', 'orig_format',
+            )
+        }
+        orig_sd_api, orig_m_api = sync_down.TwitterAPI, main_mod.TwitterAPI
+        orig_open, orig_replace = builtins.open, os.replace
+
+        def handler(req: httpx.Request) -> httpx.Response:
+            url = str(req.url)
+            if 'pbs.twimg.com/media/' in url:
+                u = url.split('/media/')[1].split('.')[0]
+                b = b'\xff\xd8\xff\xe0' + u.encode('ascii') + jpeg
+                return httpx.Response(200, content=b, headers={'Content-Length': str(len(b))})
+            if 'cur_p2' in url:
+                return httpx.Response(200, json={'data': {'user': {'result': {'__typename': 'User', 'timeline_v2': {
+                    'timeline': {'instructions': [{'type': 'TimelineAddToModule'},
+                                                  {'entries': [{'entryId': 'cursor-bottom-1', 'content': {'value': 'end'}}]}]}
+                }}}}})
+            for i, u in enumerate(users):
+                rid = str(3000 + i)
+                if f'%22userId%22:%22{rid}%22' in url or f'"userId":"{rid}"' in url:
+                    return httpx.Response(200, json={'data': {'user': {'result': {'__typename': 'User', 'timeline_v2': {
+                        'timeline': {'instructions': [{'entries': [
+                            {'entryId': 'profile-grid-0', 'content': {'items': [{'entryId': f'tweet-{900 + i}', 'item': {'itemContent': {'tweet_results': {'result': {
+                                'rest_id': str(900 + i),
+                                'core': {'user_results': {'result': {'__typename': 'User', 'rest_id': rid,
+                                                                     'core': {'name': u, 'screen_name': u},
+                                                                     'legacy': {'name': u, 'screen_name': u, 'statuses_count': 1, 'media_count': 1}}}},
+                                'legacy': {'id_str': str(900 + i), 'created_at': 'Fri Nov 20 12:00:00 +0000 2026',
+                                           'full_text': 'hi', 'favorite_count': 0, 'retweet_count': 0, 'reply_count': 0,
+                                           'extended_entities': {'media': [{'media_url_https': f'https://pbs.twimg.com/media/{u}.jpg',
+                                                                            'expanded_url': f'https://x.com/{u}/status/1/photo/1',
+                                                                            'type': 'photo', 'original_info': {'width': 2000, 'height': 2000}}]}}
+                            }}}}}]}},
+                            {'entryId': 'cursor-bottom-0', 'content': {'value': 'cur_p2'}},
+                        ]}]}
+                    }}}}})
+            raise AssertionError(url)
+
+        transport = httpx.MockTransport(handler)
+        api_inits = [0]
+        dedup_reads = [0]
+        dedup_writes = [0]
+
+        def make_api(c, p=None):
+            api_inits[0] += 1
+            return TwitterAPI(c, p, transport=transport)
+
+        def hooked_open(file, mode='r', *args, **kwargs):
+            if str(file).endswith('_dedup_index.json') and 'r' in mode:
+                dedup_reads[0] += 1
+            return orig_open(file, mode, *args, **kwargs)
+
+        def hooked_replace(src, dst):
+            if str(dst).endswith('_dedup_index.json'):
+                dedup_writes[0] += 1
+            return orig_replace(src, dst)
+
+        try:
+            cfg.save_path = save_dir
+            cfg.cookie = 'auth_token=a; ct0=b;'
+            cfg.proxies = None
+            cfg.users_path = users_path
+            cfg.users_raw = {'user_lst': list(users), 'alias': {}}
+            cfg.user_lst = list(users)
+            cfg.alias = {}
+            cfg._users_ok = True
+            cfg._users_sig = cfg._users_signature()
+            cfg.has_retweet = False
+            cfg.has_highlights = False
+            cfg.has_likes = False
+            cfg.has_video = True
+            cfg.down_log = True
+            cfg.md_output = False
+            cfg.content_dedup = True
+            cfg.orig_format = True
+            sync_down.TwitterAPI = make_api
+            main_mod.TwitterAPI = make_api
+            builtins.open = hooked_open
+            os.replace = hooked_replace
+            t0 = time.perf_counter()
+            with redirect_stdout(io.StringIO()):
+                rep = sync_down.sync()
+            elapsed_ms = (time.perf_counter() - t0) * 1000
+        finally:
+            builtins.open = orig_open
+            os.replace = orig_replace
+            sync_down.TwitterAPI = orig_sd_api
+            main_mod.TwitterAPI = orig_m_api
+            for k, v in saved_attrs.items():
+                setattr(cfg, k, v)
+
+        return {
+            'users_pulled': len(rep.baselined),
+            'seed_index_entries': n_index,
+            'elapsed_ms': round(elapsed_ms, 2),
+            'twitter_api_clients_created': api_inits[0],
+            'dedup_index_reads': dedup_reads[0],
+            'dedup_index_writes': dedup_writes[0],
+        }
+
+
 def main():
     if sys.platform == 'win32':
         sys.stdout.reconfigure(encoding='utf-8')
@@ -241,6 +372,7 @@ def main():
         'download_cache_2000_urls': bench_download_cache(2000),
         'streaming_32mb_with_resumes_heap': bench_streaming_heap(32),
         'windows_8way_multiprocess_contention': bench_multiprocess_contention(),
+        'batch_sync_20_users_session_reuse': bench_batch_sync_session_reuse(10000, 20),
     }
     print(json.dumps(result, ensure_ascii=False, indent=2))
 

@@ -503,8 +503,7 @@ _filter = ""        # 高级搜索:在 https://x.com/search-advanced 组装条�
 - **非官方接口,随时可能失效**:每个接口的 GraphQL query id 硬编码在代码里,失效时需从 x.com 网页端抓取最新值。
 - `tag_down.py` / `reply_down.py` 需要 `X-Client-Transaction-ID`(由 `tw_dl/transaction.py` 按登录态提取页面脚本生成,404 时自动刷新重试;脚本内未填 cookie 时自动复用 `settings.json` 的 `cookie` 与 `proxy`)。
 - Likes 模式不支持时间范围限制。
-- **单个文件下载失败后不会自动补下**:连续 50 次毫无进展才会放弃(有进展就一直续传),放弃后日志里有 `下载失败,已跳过`;
-  它不在下载缓存里,但增量起点已经越过它,之后的增量不会再碰到。需要时对该用户执行 `repair` 重扫一遍。
+- **单个文件瞬时下载失败后的重试机制**:连续 50 次毫无进展才会暂时跳过单个文件;在 `sync_down.py` 增量同步下,若出现非永久性失败(网络断流/CDN 5xx 等,已排除 404/403/410 永久失效),系统会保持旧基线并记录最早失败日期 `retry_since`,下一轮 `sync` 自动有界回溯补下(已成功文件直接走下载缓存跳过);若是直接运行 `python main.py` 遇失败,需要补齐时对该用户执行 `repair`。
 
 ## 效果预览
 
@@ -549,7 +548,7 @@ _filter = ""        # 高级搜索:在 https://x.com/search-advanced 组装条�
 main.py         主入口:按 settings.json 下载指定用户的媒体(含转推/Highlights/Likes)
 sync_down.py    增量拉取 + 用户名单/别名组/状态注册表管理 + 交互式菜单
 scripts/        tag_down / reply_down / text_down / profile_down / transaction_generate / csv_migrate
-                lint_repo(AST 架构与领域门禁 GCTW001..010)/ bench_telemetry(堆内存与多进程遥测)/ gate(一键全量门禁)
+                lint_repo(AST 架构与领域门禁 GCTW001..010)/ bench_telemetry(堆内存与多进程遥测)/ gate(一键全量门禁)/ install_hooks(Git 钩子安装)
 tw_dl/          公共包:api / transaction / atomic / downloader / config / csv_writer / md_writer / cache / state / dedup / utils / logger
                 progress(进度事件)/ sync_report(增量结果)
                 filters(表情包与视频规则)/ rename(改名迁移)/ alts(小号发现)/ library(存量库整理与完整性检查)

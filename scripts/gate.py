@@ -54,6 +54,7 @@ def main() -> int:
     cache_m = metrics['download_cache_2000_urls']
     stream_m = metrics['streaming_32mb_with_resumes_heap']
     mp_m = metrics['windows_8way_multiprocess_contention']
+    batch_m = metrics['batch_sync_20_users_session_reuse']
 
     failures = []
     if cache_m['write_amplification_x'] > 5.0 or cache_m['os_replace_calls'] > 5:
@@ -64,6 +65,10 @@ def main() -> int:
             or mp_m['state_entries_survived'] != mp_m['state_entries_expected']
             or mp_m['users_survived'] != mp_m['users_expected']):
         failures.append(f'Windows 多进程并发写发生丢数据或异常: {mp_m}')
+    if (batch_m['twitter_api_clients_created'] != 1
+            or batch_m['dedup_index_reads'] > 2
+            or batch_m['dedup_index_writes'] > 2):
+        failures.append(f'批量 sync 会话/索引复用退化: {batch_m}')
 
     if failures:
         for msg in failures:
