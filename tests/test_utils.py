@@ -176,3 +176,85 @@ def test_extract_latest_media_id_empty_and_broken():
     # 有条目但都解析失败
     raw = _media_raw([{'entryId': 'timeline-module-1', 'content': {'items': [{'item': {}}]}}])
     assert extract_latest_media_id(raw) is None
+
+
+# ---------- 用户对象解析:身份与资料 ----------
+
+def test_user_result_distinguishes_gone_from_error():
+    from tw_dl.utils import user_result
+    assert user_result({'data': {'user': {'result': {'__typename': 'User'}}}}) == ('ok', {'__typename': 'User'})
+    assert user_result({'data': {'user': {'result': None}}}) == ('ok', None)
+    # 真实接口对「用户名不存在 / rest_id 失效」的返回:没有 user 键
+    assert user_result({'data': {}}) == ('gone', None)
+    assert user_result({'data': {'user': {}}}) == ('gone', None)
+    # 没有用户对象又带 errors → 瞬时故障;结构完全不对 → 也是故障,不能当成「不存在」
+    assert user_result({'errors': [{'message': 'x'}], 'data': {}}) == ('error', None)
+    assert user_result({'errors': [{'message': 'x'}]}) == ('error', None)
+    assert user_result({}) == ('error', None)
+    assert user_result(None) == ('error', None)
+    # 带 errors 但数据完整:照常使用
+    assert user_result({'errors': [{'message': 'x'}], 'data': {'user': {'result': {'a': 1}}}}) == ('ok', {'a': 1})
+
+
+def _profile_raw(user):
+    items = [{'item': {'itemContent': {'tweet_results': {'result': {
+        'rest_id': '900', 'core': {'user_results': {'result': user}}}}}}}]
+    return {'data': {'user': {'result': {'__typename': 'User', 'timeline_v2': {'timeline': {'instructions': [
+        {'type': 'TimelineClearCache'},
+        {'type': 'TimelineAddEntries', 'entries': [
+            {'entryId': 'profile-grid-0', 'content': {'items': items}},
+            {'entryId': 'cursor-bottom-1', 'content': {'value': 'c'}}]}]}}}}}}
+
+
+def test_extract_profile_reads_embedded_user():
+    from tw_dl.utils import extract_profile
+    user = {'rest_id': '42', 'legacy': {
+        'screen_name': 'Handle', 'name': '昵称', 'description': '小号 @alt 链接 https://t.co/abc',
+        'location': '某地', 'statuses_count': 100, 'media_count': 9,
+        'entities': {'description': {'urls': [{'url': 'https://t.co/abc', 'expanded_url': 'https://x.com/alt'}]},
+                     'url': {'urls': [{'url': 'https://t.co/zzz', 'expanded_url': 'https://example.com/me'}]}}}}
+    p = extract_profile(_profile_raw(user), '42')
+    assert p['screen_name'] == 'Handle' and p['name'] == '昵称' and p['rest_id'] == '42'
+    assert p['bio'] == '小号 @alt 链接 https://x.com/alt'           # t.co 短链换回真实地址
+    assert p['urls'] == ['https://x.com/alt', 'https://example.com/me']
+    assert (p['statuses_count'], p['media_count'], p['location']) == (100, 9, '某地')
+
+
+def test_extract_profile_supports_newer_core_shape_and_tweet_wrapper():
+    # 新版响应把 name/screen_name 挪到 core;受限账号的推文外面多包一层 tweet
+    from tw_dl.utils import extract_profile
+    user = {'rest_id': '42', 'core': {'screen_name': 'NewShape', 'name': 'N'},
+            'legacy': {'description': 'bio', 'statuses_count': 1, 'media_count': 1}}
+    raw = _profile_raw(user)
+    item = raw['data']['user']['result']['timeline_v2']['timeline']['instructions'][1]['entries'][0]['content']['items'][0]
+    inner = item['item']['itemContent']['tweet_results']['result']
+    item['item']['itemContent']['tweet_results']['result'] = {'__typename': 'TweetWithVisibilityResults', 'tweet': inner}
+    p = extract_profile(raw, '42')
+    assert p['screen_name'] == 'NewShape' and p['name'] == 'N' and p['bio'] == 'bio'
+
+
+def test_extract_profile_only_trusts_the_timeline_owner():
+    from tw_dl.utils import extract_profile
+    other = {'rest_id': '7', 'legacy': {'screen_name': 'SomeoneElse', 'name': 'x'}}
+    assert extract_profile(_profile_raw(other), '42') is None
+    assert extract_profile(_profile_raw(other))['screen_name'] == 'SomeoneElse'     # 不给 rest_id 时不核对
+
+
+def test_extract_profile_none_when_no_tweets_or_broken():
+    from tw_dl.utils import extract_profile
+    assert extract_profile(_media_raw([])) is None
+    assert extract_profile({'data': {}}) is None
+    assert extract_profile(None) is None
+    assert extract_profile(_profile_raw({'rest_id': '42', 'legacy': {}})) is None   # 连用户名都没有
+
+
+def test_is_protected_and_is_following():
+    from tw_dl.utils import is_following, is_protected
+    assert is_protected({'legacy': {'protected': True}}) is True
+    assert is_protected({'privacy': {'protected': True}}) is True       # X 改版后的用户对象
+    assert is_protected({'legacy': {'protected': False}}) is False
+    assert is_protected({'legacy': {}}) is False and is_protected({}) is False and is_protected(None) is False
+    assert is_following({'legacy': {'following': True}}) is True
+    assert is_following({'legacy': {'following': False}}) is False
+    assert is_following({'relationship_perspectives': {'following': True}}) is True
+    assert is_following({'legacy': {}}) is None and is_following(None) is None   # 响应里没有这个信息

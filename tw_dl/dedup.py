@@ -3,25 +3,101 @@
 # - 范围:same_user + alias_group;跨组(cross)重复不删(可能是不同人巧合)
 # - 保留规则:文件名前缀 %Y-%m-%d %H-%M + snowflake 推文ID 字典序即时间序,取最早
 # - 只删「新下载的重复项」或「判定为较晚的副本」,从不删最早版本;索引原子写,损坏自动重建
+# - 索引条目先验证磁盘存在性:陈旧条目(指向已删文件)自动剔除,防止误 drop 导致内容在活跃库消失
 import hashlib
 import json
 import os
+import time
 
+from . import originals
 from .logger import logger
+from .state import BROKEN_DIRNAME, MARKER_FILENAME, LEGACY_ARCHIVED_RE
+from .filters import FILTERED_DIRNAME
+
+# 用户目录里与媒体并存的非媒体文件:CSV/MD 记录、cache_data.log 下载缓存、中断残留的 .tmp 等
+# (.pkl/.db/.ini:其他工具或 Windows 资源管理器放进来的 video_hashes.pkl / Thumbs.db / desktop.ini)
+NON_MEDIA_SUFFIXES = ('.csv', '.md', '.log', '.tmp', '.txt', '.json', '.pkl', '.db', '.ini')
+EMPTY_MD5 = 'd41d8cd98f00b204e9800998ecf8427e'      # 0 字节文件的 md5(旧版下载器失败时留下的空占位)
+
+
+def is_media_file(name):
+    """该文件是否参与内容去重/去重报告。非媒体文件混进来会被算进报告的「媒体文件」数,
+    内容相同的 MD(没有新媒体时只有表头的记录)还会被 dedup --apply 当成重复删掉"""
+    return (name not in (MARKER_FILENAME, FILTERED_DIRNAME, BROKEN_DIRNAME)
+            and not name.lower().endswith(NON_MEDIA_SUFFIXES))
+
+
+def file_md5(path, chunk=1 << 20):
+    """分块计算文件 md5(视频动辄数百 MB,不整读进内存)"""
+    m = hashlib.md5()
+    with open(path, 'rb') as fh:
+        for block in iter(lambda: fh.read(chunk), b''):
+            m.update(block)
+    return m.hexdigest()
+
+
+def write_index(path, index):
+    """原子写索引文件。
+
+    临时文件名带进程号:同步和 compress 可能同时在写,不能共用同一个临时文件 —— 实测撞过:一边刚要把它换上去,
+    另一边正开着它写,Windows 报「文件被另一个进程占用」,那一次下载被记成了失败(文件其实已经落盘)。
+    换上去那一步遇到占用(对方正开着索引读/写)就稍等重试,几百毫秒内对方就放手了。"""
+    tmp = f'{path}.{os.getpid()}.tmp'
+    try:
+        with open(tmp, 'w', encoding='utf-8') as f:
+            json.dump(index, f, ensure_ascii=False)
+        for attempt in range(30):
+            try:
+                os.replace(tmp, path)
+                return
+            except PermissionError:
+                if attempt == 29:
+                    raise
+                time.sleep(0.05 * (attempt + 1))
+    finally:
+        try:
+            os.remove(tmp)          # 换上去之后它已经不在了;没换成的不留垃圾
+        except OSError:
+            pass
 
 
 class DedupIndex:
     """全局内容索引 {md5: [{user, file}]};原子落盘,损坏重建。
-    首次使用(索引文件不存在)时全量扫描存量库建索引——否则增量下载判定不到已下载的旧文件。"""
+    首次使用(索引文件不存在)时全量扫描存量库建索引——否则增量下载判定不到已下载的旧文件。
+
+    索引只是加速手段,不是唯一依据:它会丢登记(两个进程同时在跑、进程被杀、别的途径放进来的文件 ——
+    实测有一整轮同步落盘的文件都不在索引里)。所以判定时还会按「大小相同」兜底:本人和同组成员目录里
+    与新文件一样大的现有文件,索引不认识的就现算 md5 核对。大小不同的不可能重复,所以平时几乎不多读盘。
+
+    重新编码过的文件(视频转 AV1、PNG 转 WebP,见 originals.py)按它「原来的」指纹参与判定:
+    索引里它仍登记在原始 md5 下,比大小时用的也是原始字节数。否则压缩过的内容以后被博主重发,
+    新下载的原始文件和库里这份字节对不上,就会原样再存一份。
+
+    落盘节流:库大了以后整份索引是 MB 级 JSON(10 万文件 ≈ 11.5MB,单次写 ~350ms),
+    曾每下载一个文件就整份重写一次 —— 在事件循环里同步执行,拖慢所有并发下载,
+    新用户建基线时累计写入可达数十 GB。现在最多每 PERSIST_INTERVAL 秒写一次,调用方结束时 flush()。
+    进程被杀最多丢最后几秒的登记:后果只是这几个文件暂不参与去重(多留一份重复),不会误删内容。"""
+
+    PERSIST_INTERVAL = 5.0
 
     def __init__(self, root, alias, user):
         self.root = root
         self.alias = alias or {}
         self.user = user
         self.path = os.path.join(root, '_dedup_index.json')
+        self._dirty = False
+        self._last_persist = None   # None = 本实例尚未写过盘 → 第一次改动立即落盘
+        self._sizes = None          # {字节数: {(user, file)}}:本人 + 同组成员目录里的媒体文件,首次判定时才扫
+        self._md5_cache = {}        # (user, file) → md5,兜底核对时算过的不重复算
+        self._ledgers = {}          # user → 原始指纹账本(重新编码过的文件按原始指纹参与判定)
         self.index = self._load()
         if not self.index:
             self._build_from_disk()
+
+    def _ledger(self, user):
+        if user not in self._ledgers:
+            self._ledgers[user] = originals.load(os.path.join(self.root, user))
+        return self._ledgers[user]
 
     def _load(self):
         try:
@@ -32,19 +108,21 @@ class DedupIndex:
             return {}
 
     def _build_from_disk(self):
-        """全量扫描 downloads/{user}/* 媒体文件建索引(排除 csv/归档目录)"""
+        """全量扫描 downloads/{user}/* 媒体文件建索引(排除 csv/标记文件/旧版归档目录)"""
         built = 0
         for user in sorted(os.listdir(self.root)):
             udir = os.path.join(self.root, user)
-            if not os.path.isdir(udir) or user.startswith('【已封号】'):
+            if not os.path.isdir(udir) or LEGACY_ARCHIVED_RE.match(user):
                 continue
+            ledger = self._ledger(user)
             for f in os.listdir(udir):
-                if f.endswith('.csv'):
+                if not is_media_file(f):
                     continue
                 path = os.path.join(udir, f)
                 try:
-                    with open(path, 'rb') as fh:
-                        digest = hashlib.md5(fh.read()).hexdigest()
+                    # 重新编码过的文件登记在它原始的 md5 下(账本里记着),不是现在这些字节的 md5
+                    ident = ledger.identity(f, os.path.getsize(path)) if ledger else None
+                    digest = ident[0] if ident else file_md5(path)
                 except OSError:
                     continue
                 self.index.setdefault(digest, []).append({'user': user, 'file': f})
@@ -54,10 +132,26 @@ class DedupIndex:
             self.persist()
 
     def persist(self):
-        tmp = self.path + '.tmp'
-        with open(tmp, 'w', encoding='utf-8') as f:
-            json.dump(self.index, f, ensure_ascii=False)
-        os.replace(tmp, self.path)
+        write_index(self.path, self.index)
+        self._dirty = False
+        self._last_persist = time.monotonic()
+
+    def _touch(self):
+        """登记一次索引改动;距上次落盘超过节流间隔才真正写盘"""
+        self._dirty = True
+        if self._last_persist is None or time.monotonic() - self._last_persist >= self.PERSIST_INTERVAL:
+            try:
+                self.persist()
+            except OSError as e:
+                # 判定已经做完了,写盘只是把它记下来:写不成不能让这次下载跟着算失败(文件已经落盘)。
+                # 留着脏标记,过一个节流间隔再试;最后还有 flush() 兜底
+                self._last_persist = time.monotonic()
+                logger.warning(f'去重索引暂时写不了盘(稍后重试): {e}')
+
+    def flush(self):
+        """把节流期间攒下的改动写盘(一轮下载结束时调用)"""
+        if self._dirty:
+            self.persist()
 
     def _related(self, user):
         """该 user 是否与当前用户构成去重关系(自己 或 同别名组)"""
@@ -66,16 +160,90 @@ class DedupIndex:
         my_group = next((g for g, ms in self.alias.items() if self.user in ms), None)
         return bool(my_group and user in self.alias.get(my_group, []))
 
+    def _same_size_files(self, size, base):
+        """本人和同组成员目录里,与新文件一样大的现有文件(不含新文件自己)。
+        重新编码过的文件按它原始的字节数入表,md5 直接取账本里的原始 md5(不必、也不能现算)。"""
+        if self._sizes is None:
+            self._sizes = {}
+            group = next((ms for ms in self.alias.values() if self.user in ms), [])
+            for user in dict.fromkeys([self.user, *group]):
+                ledger = self._ledger(user)
+                try:
+                    with os.scandir(os.path.join(self.root, user)) as it:
+                        for e in it:
+                            if not (is_media_file(e.name) and e.is_file()):
+                                continue
+                            actual = e.stat().st_size
+                            ident = ledger.identity(e.name, actual) if ledger else None
+                            if ident:
+                                self._md5_cache[(user, e.name)] = ident[0]
+                            self._sizes.setdefault(ident[1] if ident else actual, set()).add((user, e.name))
+                except OSError:
+                    continue
+        return [(u, f) for u, f in sorted(self._sizes.get(size, ())) if not (u == self.user and f == base)]
+
+    def _md5_of(self, user, name):
+        key = (user, name)
+        if key not in self._md5_cache:
+            try:
+                self._md5_cache[key] = file_md5(os.path.join(self.root, user, name))
+            except OSError:
+                self._md5_cache[key] = None
+        return self._md5_cache[key]
+
+    def _forget(self, size, user, name):
+        if self._sizes is not None and size:
+            self._sizes.get(size, set()).discard((user, name))
+
+    def _entry_live(self, m, size, md5=None):
+        """索引条目是否仍然可信:指向的文件还在(外部删除/dedup --apply 后索引可能陈旧),
+        而且和新文件一样大 —— 大小不同说明那个文件的内容已经不是登记时的内容了(同名重下、被别的工具改写),
+        再信它就会把新内容当成「重复」丢掉,而磁盘上其实一份都没有。
+        重新编码过的文件比的是账本里的原始字节数(并且账本里的原始 md5 要和这个条目登记的一致)。
+        size=0(新文件不在磁盘上,无从比较)时只看文件是否存在。"""
+        try:
+            actual = os.path.getsize(os.path.join(self.root, m['user'], m['file']))
+        except OSError:
+            return False
+        if not size:
+            return True
+        ledger = self._ledger(m['user'])
+        ident = ledger.identity(m['file'], actual) if ledger else None
+        if ident:
+            return ident[1] == size and (md5 is None or ident[0] == md5)
+        return actual == size
+
     def decide(self, md5, filename):
         """下载完成后判定;返回 'keep'(登记/保留)或 'drop'(删除本次下载)。
-        同 md5 且存在同用户/同组副本 → 保留时间戳最早的一份(字典序即时间序)。"""
+        同 md5 且存在同用户/同组副本 → 保留时间戳最早的一份(字典序即时间序)。
+        先剔除陈旧条目(指向的文件已删、或已不是登记时的内容):否则「唯一副本已不存在」时仍会误 drop,
+        新内容永远留不下来(封号迁移/手动删文件后曾会出现)。
+        再按大小兜底找索引漏登记的副本(见类说明)。"""
         base = os.path.basename(filename)
+        try:
+            size = os.path.getsize(filename)
+        except OSError:
+            size = 0        # 文件不在磁盘上(调用方没先落盘):没法按大小核对/兜底,只用索引
         matches = self.index.get(md5, [])
+        live = [m for m in matches if self._entry_live(m, size, md5)]
+        healed = len(live) != len(matches)
+        if size:
+            # 兜底:索引不认识、但和新文件一样大的现有文件 → 现算 md5 核对,相同就补进索引
+            known = {(m['user'], m['file']) for m in live}
+            for user, name in self._same_size_files(size, base):
+                if (user, name) not in known and self._md5_of(user, name) == md5:
+                    live.append({'user': user, 'file': name})
+                    healed = True
+        if healed:
+            self.index[md5] = live  # 陈旧条目自愈 / 补登记
+            matches = live
         related = [m for m in matches if self._related(m['user'])]
         if not related:
             # 无重复(或仅跨组副本):登记,保留
             self.index[md5] = matches + [{'user': self.user, 'file': base}]
-            self.persist()
+            if self._sizes is not None and size:
+                self._sizes.setdefault(size, set()).add((self.user, base))
+            self._touch()
             return 'keep'
         oldest = min([base] + [m['file'] for m in related])
         if base == oldest:
@@ -85,13 +253,193 @@ class DedupIndex:
             for m in dups:
                 try:
                     os.remove(os.path.join(self.root, m['user'], m['file']))
+                    self._forget(size, m['user'], m['file'])
                     logger.info(f'去重: 删除较晚副本 {m["user"]}/{m["file"]},保留最早版本 {self.user}/{base}')
                 except OSError as e:
                     logger.warning(f'去重删除失败 {m["user"]}/{m["file"]}: {e}')
             self.index[md5] = [m for m in matches if m not in related] + [{'user': self.user, 'file': base}]
-            self.persist()
+            if self._sizes is not None and size:
+                self._sizes.setdefault(size, set()).add((self.user, base))
+            self._touch()
             return 'keep'
-        # 本次下载较晚:丢弃(不登记)
+        # 本次下载较晚:丢弃(不登记);只有陈旧条目被剔除时索引才有改动
         logger.info(f'去重: {self.user}/{base} 与 {related[0]["user"]}/{related[0]["file"]} 内容相同,保留最早版本')
-        self.persist()
+        if healed:
+            self._touch()
+        self._forget(size, self.user, base)     # 调用方随后会删掉这个新文件
         return 'drop'
+
+
+def prune_index(root, removed):
+    """把已删除文件从 _dedup_index.json 中剔除(dedup --apply / 手动清理后调用)。
+    removed: {(user, basename), ...};索引不存在时为空操作。"""
+    path = os.path.join(root, '_dedup_index.json')
+    try:
+        with open(path, 'r', encoding='utf-8') as f:
+            index = json.load(f)
+        if not isinstance(index, dict):
+            return False
+    except (FileNotFoundError, json.JSONDecodeError, OSError):
+        return False
+    changed = False
+    for md5 in list(index):
+        entries = index[md5]
+        if isinstance(entries, list):
+            live = [m for m in entries if (m.get('user'), os.path.basename(m.get('file', ''))) not in removed]
+            if len(live) != len(entries):
+                index[md5] = live
+                changed = True
+        if not index[md5]:
+            del index[md5]
+            changed = True
+    if changed:
+        try:
+            write_index(path, index)
+        except OSError as e:
+            logger.warning(f'去重索引写回失败: {e}')
+            return False
+    return changed
+
+
+def rename_user_in_index(root, old, new):
+    """用户目录改名后,把索引里 user=old 的条目改成 new。不改的话这些条目指向已不存在的路径,
+    会被当成陈旧条目剔除,老文件从此不参与去重。索引不存在时为空操作;返回改动的条目数。"""
+    path = os.path.join(root, '_dedup_index.json')
+    try:
+        with open(path, 'r', encoding='utf-8') as f:
+            index = json.load(f)
+        if not isinstance(index, dict):
+            return 0
+    except (FileNotFoundError, json.JSONDecodeError, OSError):
+        return 0
+    changed = 0
+    for entries in index.values():
+        if isinstance(entries, list):
+            for m in entries:
+                if isinstance(m, dict) and m.get('user') == old:
+                    m['user'] = new
+                    changed += 1
+    if changed:
+        try:
+            write_index(path, index)
+        except OSError as e:
+            logger.warning(f'去重索引写回失败: {e}')
+            return 0
+    return changed
+
+
+def rename_files_in_index(root, user, mapping):
+    """某个用户目录里的文件改了名(compress 把 PNG 转成 WebP 会换扩展名):把索引里对应的条目改过去。
+    mapping: {旧文件名: 新文件名}。不改的话这些条目指向已不存在的文件,会被当成陈旧条目剔除
+    (内容仍能靠账本按原始大小兜底认出来,但索引白白少了登记)。返回改动的条目数;索引不存在时为空操作。"""
+    if not mapping:
+        return 0
+    path = os.path.join(root, '_dedup_index.json')
+    try:
+        with open(path, 'r', encoding='utf-8') as f:
+            index = json.load(f)
+        if not isinstance(index, dict):
+            return 0
+    except (FileNotFoundError, json.JSONDecodeError, OSError):
+        return 0
+    changed = 0
+    for entries in index.values():
+        if isinstance(entries, list):
+            for m in entries:
+                if isinstance(m, dict) and m.get('user') == user and m.get('file') in mapping:
+                    m['file'] = mapping[m['file']]
+                    changed += 1
+    if changed:
+        try:
+            write_index(path, index)
+        except OSError as e:
+            logger.warning(f'去重索引写回失败: {e}')
+            return 0
+    return changed
+
+
+def reconcile_index(root, only=None):
+    """让索引与磁盘对齐 → (补登记的文件数, 清掉的条目数)。
+    补上磁盘上有、索引里没有的媒体文件(要读它们算 md5,通常只有零星几个;
+    重新编码过的文件直接用账本里的原始 md5,见 originals.py);
+    清掉无效条目:非媒体文件(早期建索引时混进来的 cache_data.log 等)、指向已不存在的文件、
+    登记为「空文件」而文件现在有内容(坏文件被原名重下修好之后)—— 最后这种会按真实内容重新登记。
+    only: 只处理这些用户的目录(None = 全库)。索引不存在时为空操作 —— 下次下载会从存量库重建。"""
+    path = os.path.join(root, '_dedup_index.json')
+    try:
+        with open(path, 'r', encoding='utf-8') as f:
+            index = json.load(f)
+        if not isinstance(index, dict):
+            return 0, 0
+    except (FileNotFoundError, json.JSONDecodeError, OSError):
+        return 0, 0
+    try:
+        users = [u for u in sorted(os.listdir(root))
+                 if os.path.isdir(os.path.join(root, u)) and not LEGACY_ARCHIVED_RE.match(u)
+                 and (only is None or u in only)]
+    except OSError:
+        return 0, 0
+    on_disk = {}        # user → {文件名: 字节数}
+    truth = {}          # (user, 文件名) → 原始 md5:重新编码过的文件,以账本为准(现算只会得到转码后字节的 md5)
+    for user in users:
+        on_disk[user] = {}
+        ledger = originals.load(os.path.join(root, user))
+        try:
+            with os.scandir(os.path.join(root, user)) as it:
+                for e in it:
+                    if is_media_file(e.name) and e.is_file():
+                        size = on_disk[user][e.name] = e.stat().st_size
+                        ident = ledger.identity(e.name, size) if ledger else None
+                        if ident:
+                            truth[(user, e.name)] = ident[0]
+        except OSError:
+            continue
+
+    def stale(md5, user, name):
+        if not is_media_file(name):
+            return True
+        if user not in on_disk:
+            # 没扫到的目录:限定了范围时不归这次管;全库模式下说明目录已不存在(或是旧版归档目录)
+            return only is None
+        if name not in on_disk[user]:
+            return True
+        if truth.get((user, name), md5) != md5:
+            return True     # 重新编码过的文件登记在了别的 md5 下(比如被当成普通文件现算过):以账本为准
+        return md5 == EMPTY_MD5 and on_disk[user][name] > 0
+
+    dropped = 0
+    indexed = set()
+    for md5 in list(index):
+        entries = index[md5]
+        if not isinstance(entries, list):
+            continue
+        kept = []
+        for m in entries:
+            user, name = (m.get('user'), m.get('file') or '') if isinstance(m, dict) else (None, '')
+            if stale(md5, user, name):
+                dropped += 1
+                continue
+            kept.append(m)
+            indexed.add((user, name))
+        if kept:
+            index[md5] = kept
+        else:
+            del index[md5]
+    added = 0
+    for user in users:
+        for name in sorted(on_disk[user]):
+            if (user, name) in indexed:
+                continue
+            try:
+                digest = truth.get((user, name)) or file_md5(os.path.join(root, user, name))
+            except OSError:
+                continue
+            index.setdefault(digest, []).append({'user': user, 'file': name})
+            added += 1
+    if added or dropped:
+        try:
+            write_index(path, index)
+        except OSError as e:
+            logger.warning(f'去重索引写回失败: {e}')
+            return 0, 0
+    return added, dropped

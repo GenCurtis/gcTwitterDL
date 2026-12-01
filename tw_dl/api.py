@@ -33,13 +33,19 @@ class TwitterAPI:
         """transport 仅供测试注入(httpx.MockTransport);async_client 惰性创建——
         必须在事件循环内创建/关闭(循环外创建会泄漏且关闭时报错),由 download_control 的
         asyncio.run 内 ensure_async_client() + aclose() 管理生命周期。"""
-        self.headers = build_headers(cookie)
         self.proxies = proxy
         self._transport = transport
-        self.client = httpx.Client(headers=self.headers, proxy=proxy,
+        self.client = httpx.Client(headers=build_headers(cookie), proxy=proxy,
                                    timeout=(5.0, 30.0), follow_redirects=True,
                                    transport=transport)
+        # api.headers 就是 client 自己的 Headers 对象,不是一份独立 dict:
+        # 脚本里 api.headers['x-client-transaction-id'] = ... / ['referer'] = ... 必须真正随请求发出。
+        # 曾是独立 dict —— httpx 构造时已拷贝请求头,之后改 dict 不生效(SearchTimeline 缺 transaction id)
+        self.headers = self.client.headers
         self.async_client = None
+        # GraphQL 调用次数(配额消耗口径):在 get_json 里统一累加,
+        # 让「本次运行花了多少次 API」不依赖调用方是否记得手动统计
+        self.call_count = 0
 
     def close(self):
         self.client.close()
@@ -56,10 +62,17 @@ class TwitterAPI:
             await self.async_client.aclose()
             self.async_client = None
 
+    def _count_call(self):
+        """计一次 GraphQL 调用。独立方法而非内联在 get_json 里,
+        好让测试能直接验证这个计数(它就是配额消耗的唯一权威口径)。"""
+        self.call_count += 1
+
     def get_json(self, url, retries=5):
         """同步 API 调用:网络错误/5xx 退避重试;配额耗尽立即抛 RateLimitError;
-        401/403 抛 AuthError;其余抛 TwitterAPIError。"""
+        401/403 抛 AuthError;其余抛 TwitterAPIError。
+        每次调用(含重试)累加 self.call_count —— 配额消耗的唯一权威口径。"""
         last_err = None
+        self._count_call()
         for attempt in range(retries):
             try:
                 response = self.client.get(quote_url(url))

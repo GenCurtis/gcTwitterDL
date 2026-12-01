@@ -85,6 +85,49 @@ def check_user_status(result):
     return 'ok'
 
 
+def is_protected(result):
+    """用户对象是不是私密账号(锁推)。
+
+    私密账号按用户名查(UserByScreenName)是个正常的 User;但登录的账号没有关注它时,
+    它的媒体时间线(UserMedia)返回 UserUnavailable —— 和封号一模一样。只看时间线会把「转成私密」
+    误判成「封号」(实测:简介里声明的 private 小号一加进名单就被登记成了封号)。
+    字段位置两处都认:现在在 legacy.protected,X 改版后的用户对象挪到 privacy.protected。"""
+    if not isinstance(result, dict):
+        return False
+    legacy = result.get('legacy') or {}
+    privacy = result.get('privacy') or {}
+    return bool(legacy.get('protected') or privacy.get('protected'))
+
+
+def is_following(result):
+    """登录的账号是否关注了这个用户 → True / False / None(响应里没有这个信息)"""
+    if not isinstance(result, dict):
+        return None
+    for holder in (result.get('legacy') or {}, result.get('relationship_perspectives') or {}):
+        if isinstance(holder.get('following'), bool):
+            return holder['following']
+    return None
+
+
+def user_result(raw_data):
+    """从 200 响应里取用户对象 → (kind, result),kind ∈ ok / gone / error。
+
+    gone = 这个用户名(或 rest_id)查不到人。X 对此返回的是 {"data": {}} —— 根本没有 user 键,
+    而不是 result=None。曾经把它当成「响应结构异常」归为 error:改了 ID 或注销的账号于是每轮都
+    白查一次、永远「侦测失败,下次重试」,既不登记也不提醒(实测名单里有 3 个账号这样挂了半年)。
+    只有「没有用户对象、同时带 errors」才算瞬时故障;带 errors 但数据完整的响应照常使用
+    (GraphQL 常为个别子字段附带 errors)。"""
+    if not isinstance(raw_data, dict):
+        return 'error', None
+    data = raw_data.get('data')
+    user = data.get('user') if isinstance(data, dict) else None
+    if isinstance(user, dict) and 'result' in user:
+        return 'ok', user['result']
+    if raw_data.get('errors') or not isinstance(data, dict):
+        return 'error', None
+    return 'gone', None
+
+
 def extract_latest_media_id(raw_data):
     """从 UserMedia 第一页响应中提取最新媒体推文 ID(snowflake,单调递增)。
     推文 ID 是时间的有序代理:比数量类信号(statuses_count/media_count)可靠——
@@ -122,6 +165,75 @@ def extract_latest_media_id(raw_data):
             return int(result['rest_id'])
         except (KeyError, TypeError, ValueError):
             continue
+    return None
+
+
+def _first_page_tweets(raw_data):
+    """UserMedia 第一页里的推文 result(已解开 tweet 包装),按出现顺序产出;结构不符就什么都不产出"""
+    try:
+        instructions = raw_data['data']['user']['result']['timeline_v2']['timeline']['instructions']
+    except (KeyError, TypeError):
+        return
+    for ins in instructions or []:
+        if not isinstance(ins, dict):
+            continue
+        for entry in ins.get('entries') or []:
+            content = (entry or {}).get('content') or {}
+            holders = [(it or {}).get('item') or {} for it in content.get('items') or []] or [content]
+            for holder in holders:
+                try:
+                    result = holder['itemContent']['tweet_results']['result']
+                except (KeyError, TypeError):
+                    continue
+                if isinstance(result, dict) and isinstance(result.get('tweet'), dict):
+                    result = result['tweet']
+                if isinstance(result, dict):
+                    yield result
+
+
+def extract_profile(raw_data, rest_id=None):
+    """时间线主人**当前**的资料,取自推文里内嵌的用户对象 —— 侦测本来就要发这次请求,零额外 API。
+
+    返回 {rest_id, screen_name, name, bio, urls, location, statuses_count, media_count},
+    没有媒体推文或结构不符时返回 None。用途:
+      - screen_name:用户改了 ID 也能当场发现(追踪靠的是不变的数字 rest_id)
+      - bio / urls:找简介里提到的小号
+      - 两个推数:以前以为只有 UserByScreenName 才有,其实这里每轮都白送
+    rest_id 给定时只认这个人(UserMedia 时间线全是本人推文,多核对一道防止拿错)。"""
+    for result in _first_page_tweets(raw_data):
+        try:
+            user = result['core']['user_results']['result']
+        except (KeyError, TypeError):
+            continue
+        if not isinstance(user, dict):
+            continue
+        uid = user.get('rest_id')
+        if rest_id and uid and str(uid) != str(rest_id):
+            continue
+        legacy = user.get('legacy') or {}
+        core = user.get('core') or {}       # 新版响应把 name/screen_name 挪到了 core,两处都认
+        screen_name = legacy.get('screen_name') or core.get('screen_name')
+        if not screen_name:
+            continue
+        entities = legacy.get('entities') or {}
+        bio = legacy.get('description') or (user.get('profile_bio') or {}).get('description') or ''
+        urls = []
+        for part in ('description', 'url'):
+            for u in (entities.get(part) or {}).get('urls') or []:
+                expanded = (u or {}).get('expanded_url')
+                if not expanded:
+                    continue
+                if u.get('url'):
+                    bio = bio.replace(u['url'], expanded)    # 简介里的 t.co 短链换回真实地址
+                if expanded not in urls:
+                    urls.append(expanded)
+        location = legacy.get('location')
+        if isinstance(location, dict):
+            location = location.get('location')
+        return {'rest_id': str(uid) if uid else None, 'screen_name': screen_name,
+                'name': legacy.get('name') or core.get('name'), 'bio': bio, 'urls': urls,
+                'location': location or '', 'statuses_count': legacy.get('statuses_count'),
+                'media_count': legacy.get('media_count')}
     return None
 
 

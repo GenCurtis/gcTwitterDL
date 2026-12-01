@@ -193,3 +193,22 @@ def test_async_client_lazy_and_lifecycle(monkeypatch):
     asyncio.run(api.aclose())
     assert api.async_client is None
     api.close()
+
+
+def test_header_mutation_reaches_request():
+    # tag_down/reply_down/text_down 在请求前改 api.headers['x-client-transaction-id'] / ['referer']:
+    # 曾是构造时就被 httpx 拷走的独立 dict,改了不生效 → SearchTimeline 缺 transaction id
+    seen = {}
+
+    def handler(req):
+        seen.update(req.headers)
+        return httpx.Response(200, json={})
+
+    api = make_api(handler)
+    try:
+        api.headers['x-client-transaction-id'] = 'abc'
+        api.get_json('https://x.com/i/api/graphql/q/SearchTimeline')
+        assert seen.get('x-client-transaction-id') == 'abc'
+        assert seen.get('x-csrf-token') == 'y'          # 原有认证头不受影响
+    finally:
+        api.close()
