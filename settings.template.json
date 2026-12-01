@@ -34,6 +34,8 @@
   "media_count_limit": 350,
   "media_count_limit_info": "限制单个md文件中包含媒体链接的数量, 默认为 350, 建议使用vscode等动态加载工具打开, 填 0 则不限制",
   "media_count_limit_info_2": "输出格式为：用户名-文件生成日期_文件计数_文件第一条推文的年月日期",
+  "content_dedup": true,
+  "content_dedup_info": "下载时按内容 md5 在同用户/同别名组内自动去重,只保留时间戳最早的一份(CSV 仍记录推文)",
   "__filter__": "--------------- 表情包过滤(默认开启 meme 档 + 所有 GIF;已下载的用 sync_down.py memes 处理) ---------------",
   "skip_reply_media": "meme",
   "skip_reply_media_info": "回复别人时的配图怎么处理(自己接自己的串不算回复): meme=只跳过 GIF 和长边小于 meme_max_side 的图(默认;回复里的原图和视频照常下载) / off=全部下载 / all=回复里的媒体一律不下",

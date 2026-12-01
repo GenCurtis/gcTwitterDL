@@ -10,6 +10,7 @@ import os
 import re
 import time
 
+from .atomic import advisory_lock, atomic_write_json, read_text_retry
 from .logger import logger
 
 STATE_FILENAME = '_sync_state.json'
@@ -68,10 +69,9 @@ class StateDict(dict):
 
 def _read_state_file(save_path):
     try:
-        with open(state_path(save_path), 'r', encoding='utf-8') as f:
-            data = json.load(f)
-            return data if isinstance(data, dict) else {}
-    except (FileNotFoundError, json.JSONDecodeError):
+        data = json.loads(read_text_retry(state_path(save_path), encoding='utf-8'))
+        return data if isinstance(data, dict) else {}
+    except (FileNotFoundError, json.JSONDecodeError, UnicodeDecodeError):
         return {}
 
 
@@ -80,32 +80,31 @@ def load_state(save_path):
 
 
 def save_state(save_path, state):
-    """原子写回状态文件。state 是 load_state 给的 StateDict 时按条目合并(见 StateDict);
+    """原子写回状态文件。state 是 load_state 给的 StateDict 时在跨进程锁内按条目合并(见 StateDict);
     普通 dict 则整份写入(调用方自己组装的完整状态)。"""
     os.makedirs(save_path, exist_ok=True)
-    out = state
-    if isinstance(state, StateDict):
-        disk = _read_state_file(save_path)
-        out = dict(disk)
-        for key in set(state) | set(state.base):
-            ours, was = state.get(key, _ABSENT), state.base.get(key, _ABSENT)
-            if ours == was:
-                continue                    # 本进程没动过这一条:保留磁盘上的(可能是别的进程刚写的)
-            if ours is _ABSENT:
-                out.pop(key, None)          # 本进程删掉的
-            else:
-                out[key] = ours             # 本进程改过/新增的
-        # 别的进程的改动同步回内存(只替换确实不一样的条目,单进程使用时对象一个都不换)
-        for key in set(state) | set(out):
-            if key not in out:
-                del state[key]
-            elif state.get(key, _ABSENT) != out[key]:
-                state[key] = out[key]
-        state.base = copy.deepcopy(out)
-    tmp = state_path(save_path) + '.tmp'
-    with open(tmp, 'w', encoding='utf-8') as f:
-        json.dump(out, f, ensure_ascii=False, indent=2)
-    os.replace(tmp, state_path(save_path))
+    target = state_path(save_path)
+    with advisory_lock(target):
+        out = state
+        if isinstance(state, StateDict):
+            disk = _read_state_file(save_path)
+            out = dict(disk)
+            for key in set(state) | set(state.base):
+                ours, was = state.get(key, _ABSENT), state.base.get(key, _ABSENT)
+                if ours == was:
+                    continue                    # 本进程没动过这一条:保留磁盘上的(可能是别的进程刚写的)
+                if ours is _ABSENT:
+                    out.pop(key, None)          # 本进程删掉的
+                else:
+                    out[key] = ours             # 本进程改过/新增的
+            # 别的进程的改动同步回内存(只替换确实不一样的条目,单进程使用时对象一个都不换)
+            for key in set(state) | set(out):
+                if key not in out:
+                    del state[key]
+                elif state.get(key, _ABSENT) != out[key]:
+                    state[key] = out[key]
+            state.base = copy.deepcopy(out)
+        atomic_write_json(target, out, indent=2)
 
 
 def marker_path(save_path, user):

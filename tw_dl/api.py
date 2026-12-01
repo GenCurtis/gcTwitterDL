@@ -4,7 +4,7 @@ import time
 
 import httpx
 
-from .utils import UA, quote_url, build_headers
+from .utils import quote_url, build_headers
 from .logger import logger
 
 

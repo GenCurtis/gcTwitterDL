@@ -1,7 +1,6 @@
 # -*- coding: utf-8 -*-
 # MdWriter:推文分组、日期标题、视频标签、分卷、转推注释
 import glob
-import os
 
 from tw_dl.md_writer import MdWriter
 

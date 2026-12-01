@@ -100,7 +100,7 @@ def test_index_persists_across_instances(tmp_path):
 
 
 def test_corrupt_index_recovers(tmp_path):
-    with open(os.path.join(str(tmp_path), '_dedup_index.json'), 'w') as f:
+    with open(os.path.join(str(tmp_path), '_dedup_index.json'), 'w', encoding='utf-8') as f:
         f.write('not json')
     idx = DedupIndex(str(tmp_path), {}, 'u1')
     assert idx.decide('md5a', os.path.join(str(tmp_path), 'u1', '2024-01-01 00-00-111-img0.jpg')) == 'keep'
@@ -114,7 +114,7 @@ def test_builds_index_from_existing_library(tmp_path):
         f.write(b'same')
     with open(os.path.join(str(tmp_path), 'u2', '2025-01-01 00-00-222-img0.jpg'), 'wb') as f:
         f.write(b'same')
-    with open(os.path.join(str(tmp_path), 'u1', '2024-01-01 00-00-111.csv'), 'w') as f:
+    with open(os.path.join(str(tmp_path), 'u1', '2024-01-01 00-00-111.csv'), 'w', encoding='utf-8') as f:
         f.write('x')  # csv 不登记
 
     idx = DedupIndex(str(tmp_path), {}, 'u1')

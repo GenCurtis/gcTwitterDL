@@ -10,6 +10,7 @@ import os
 import time
 
 from . import originals
+from .atomic import advisory_lock, atomic_write_json, read_text_retry
 from .logger import logger
 from .state import BROKEN_DIRNAME, MARKER_FILENAME, LEGACY_ARCHIVED_RE
 from .filters import FILTERED_DIRNAME
@@ -37,28 +38,54 @@ def file_md5(path, chunk=1 << 20):
 
 
 def write_index(path, index):
-    """原子写索引文件。
+    """原子写索引文件(临时文件名带进程号,遇 Windows 句柄占用自动重试,实现收口于 tw_dl.atomic)。"""
+    atomic_write_json(path, index, include_tid=False, sleep_fn=time.sleep)
 
-    临时文件名带进程号:同步和 compress 可能同时在写,不能共用同一个临时文件 —— 实测撞过:一边刚要把它换上去,
-    另一边正开着它写,Windows 报「文件被另一个进程占用」,那一次下载被记成了失败(文件其实已经落盘)。
-    换上去那一步遇到占用(对方正开着索引读/写)就稍等重试,几百毫秒内对方就放手了。"""
-    tmp = f'{path}.{os.getpid()}.tmp'
-    try:
-        with open(tmp, 'w', encoding='utf-8') as f:
-            json.dump(index, f, ensure_ascii=False)
-        for attempt in range(30):
-            try:
-                os.replace(tmp, path)
-                return
-            except PermissionError:
-                if attempt == 29:
-                    raise
-                time.sleep(0.05 * (attempt + 1))
-    finally:
-        try:
-            os.remove(tmp)          # 换上去之后它已经不在了;没换成的不留垃圾
-        except OSError:
-            pass
+
+def _snapshot_pairs(index):
+    snap = {}
+    for md5, entries in (index or {}).items():
+        if isinstance(entries, list):
+            pairs = {(m.get('user'), m.get('file')) for m in entries
+                     if isinstance(m, dict) and m.get('user') and m.get('file')}
+            if pairs:
+                snap[md5] = pairs
+    return snap
+
+
+def _merge_index_delta(base_snap, mem_index, disk_index):
+    """三路增量合并(base 快照 / 当前进程内存态 / 磁盘最新态):
+    保留其他进程(如 compress 改扩展名、prune 删陈旧项、并发下载进程新增项)写入磁盘的变更,
+    仅叠加本实例实际新增或显式剔除的 (user, file) 对,杜绝整份快照回写冲掉并发更新。"""
+    if not disk_index and not base_snap:
+        return {k: list(v) for k, v in mem_index.items() if isinstance(v, list) and v}
+    merged = {}
+    all_keys = set(disk_index) | set(mem_index) | set(base_snap)
+    for md5 in all_keys:
+        base_set = base_snap.get(md5, set())
+        our_list = [m for m in (mem_index.get(md5) or []) if isinstance(m, dict) and m.get('user') and m.get('file')]
+        our_set = {(m['user'], m['file']) for m in our_list}
+        added_by_us = our_set - base_set
+        removed_by_us = base_set - our_set
+
+        out_list = []
+        seen = set()
+        for m in (disk_index.get(md5) or []):
+            if not (isinstance(m, dict) and m.get('user') and m.get('file')):
+                continue
+            pair = (m['user'], m['file'])
+            if pair in removed_by_us or pair in seen:
+                continue
+            seen.add(pair)
+            out_list.append(m)
+        for m in our_list:
+            pair = (m['user'], m['file'])
+            if pair in added_by_us and pair not in seen:
+                seen.add(pair)
+                out_list.append(m)
+        if out_list:
+            merged[md5] = out_list
+    return merged
 
 
 class DedupIndex:
@@ -91,6 +118,7 @@ class DedupIndex:
         self._md5_cache = {}        # (user, file) → md5,兜底核对时算过的不重复算
         self._ledgers = {}          # user → 原始指纹账本(重新编码过的文件按原始指纹参与判定)
         self.index = self._load()
+        self._base_snap = _snapshot_pairs(self.index)
         if not self.index:
             self._build_from_disk()
 
@@ -101,10 +129,9 @@ class DedupIndex:
 
     def _load(self):
         try:
-            with open(self.path, 'r', encoding='utf-8') as f:
-                data = json.load(f)
+            data = json.loads(read_text_retry(self.path, encoding='utf-8'))
             return data if isinstance(data, dict) else {}
-        except (FileNotFoundError, json.JSONDecodeError):
+        except (FileNotFoundError, json.JSONDecodeError, UnicodeDecodeError):
             return {}
 
     def _build_from_disk(self):
@@ -132,7 +159,12 @@ class DedupIndex:
             self.persist()
 
     def persist(self):
-        write_index(self.path, self.index)
+        with advisory_lock(self.path):
+            disk = self._load()
+            merged = _merge_index_delta(self._base_snap, self.index, disk)
+            write_index(self.path, merged)
+            self.index = merged
+            self._base_snap = _snapshot_pairs(merged)
         self._dirty = False
         self._last_persist = time.monotonic()
 
@@ -274,58 +306,58 @@ def prune_index(root, removed):
     """把已删除文件从 _dedup_index.json 中剔除(dedup --apply / 手动清理后调用)。
     removed: {(user, basename), ...};索引不存在时为空操作。"""
     path = os.path.join(root, '_dedup_index.json')
-    try:
-        with open(path, 'r', encoding='utf-8') as f:
-            index = json.load(f)
-        if not isinstance(index, dict):
-            return False
-    except (FileNotFoundError, json.JSONDecodeError, OSError):
-        return False
-    changed = False
-    for md5 in list(index):
-        entries = index[md5]
-        if isinstance(entries, list):
-            live = [m for m in entries if (m.get('user'), os.path.basename(m.get('file', ''))) not in removed]
-            if len(live) != len(entries):
-                index[md5] = live
-                changed = True
-        if not index[md5]:
-            del index[md5]
-            changed = True
-    if changed:
+    with advisory_lock(path):
         try:
-            write_index(path, index)
-        except OSError as e:
-            logger.warning(f'去重索引写回失败: {e}')
+            index = json.loads(read_text_retry(path, encoding='utf-8'))
+            if not isinstance(index, dict):
+                return False
+        except (FileNotFoundError, json.JSONDecodeError, UnicodeDecodeError, OSError):
             return False
-    return changed
+        changed = False
+        for md5 in list(index):
+            entries = index[md5]
+            if isinstance(entries, list):
+                live = [m for m in entries if (m.get('user'), os.path.basename(m.get('file', ''))) not in removed]
+                if len(live) != len(entries):
+                    index[md5] = live
+                    changed = True
+            if not index[md5]:
+                del index[md5]
+                changed = True
+        if changed:
+            try:
+                write_index(path, index)
+            except OSError as e:
+                logger.warning(f'去重索引写回失败: {e}')
+                return False
+        return changed
 
 
 def rename_user_in_index(root, old, new):
     """用户目录改名后,把索引里 user=old 的条目改成 new。不改的话这些条目指向已不存在的路径,
     会被当成陈旧条目剔除,老文件从此不参与去重。索引不存在时为空操作;返回改动的条目数。"""
     path = os.path.join(root, '_dedup_index.json')
-    try:
-        with open(path, 'r', encoding='utf-8') as f:
-            index = json.load(f)
-        if not isinstance(index, dict):
-            return 0
-    except (FileNotFoundError, json.JSONDecodeError, OSError):
-        return 0
-    changed = 0
-    for entries in index.values():
-        if isinstance(entries, list):
-            for m in entries:
-                if isinstance(m, dict) and m.get('user') == old:
-                    m['user'] = new
-                    changed += 1
-    if changed:
+    with advisory_lock(path):
         try:
-            write_index(path, index)
-        except OSError as e:
-            logger.warning(f'去重索引写回失败: {e}')
+            index = json.loads(read_text_retry(path, encoding='utf-8'))
+            if not isinstance(index, dict):
+                return 0
+        except (FileNotFoundError, json.JSONDecodeError, UnicodeDecodeError, OSError):
             return 0
-    return changed
+        changed = 0
+        for entries in index.values():
+            if isinstance(entries, list):
+                for m in entries:
+                    if isinstance(m, dict) and m.get('user') == old:
+                        m['user'] = new
+                        changed += 1
+        if changed:
+            try:
+                write_index(path, index)
+            except OSError as e:
+                logger.warning(f'去重索引写回失败: {e}')
+                return 0
+        return changed
 
 
 def rename_files_in_index(root, user, mapping):
@@ -335,27 +367,27 @@ def rename_files_in_index(root, user, mapping):
     if not mapping:
         return 0
     path = os.path.join(root, '_dedup_index.json')
-    try:
-        with open(path, 'r', encoding='utf-8') as f:
-            index = json.load(f)
-        if not isinstance(index, dict):
-            return 0
-    except (FileNotFoundError, json.JSONDecodeError, OSError):
-        return 0
-    changed = 0
-    for entries in index.values():
-        if isinstance(entries, list):
-            for m in entries:
-                if isinstance(m, dict) and m.get('user') == user and m.get('file') in mapping:
-                    m['file'] = mapping[m['file']]
-                    changed += 1
-    if changed:
+    with advisory_lock(path):
         try:
-            write_index(path, index)
-        except OSError as e:
-            logger.warning(f'去重索引写回失败: {e}')
+            index = json.loads(read_text_retry(path, encoding='utf-8'))
+            if not isinstance(index, dict):
+                return 0
+        except (FileNotFoundError, json.JSONDecodeError, UnicodeDecodeError, OSError):
             return 0
-    return changed
+        changed = 0
+        for entries in index.values():
+            if isinstance(entries, list):
+                for m in entries:
+                    if isinstance(m, dict) and m.get('user') == user and m.get('file') in mapping:
+                        m['file'] = mapping[m['file']]
+                        changed += 1
+        if changed:
+            try:
+                write_index(path, index)
+            except OSError as e:
+                logger.warning(f'去重索引写回失败: {e}')
+                return 0
+        return changed
 
 
 def reconcile_index(root, only=None):
@@ -366,80 +398,80 @@ def reconcile_index(root, only=None):
     登记为「空文件」而文件现在有内容(坏文件被原名重下修好之后)—— 最后这种会按真实内容重新登记。
     only: 只处理这些用户的目录(None = 全库)。索引不存在时为空操作 —— 下次下载会从存量库重建。"""
     path = os.path.join(root, '_dedup_index.json')
-    try:
-        with open(path, 'r', encoding='utf-8') as f:
-            index = json.load(f)
-        if not isinstance(index, dict):
-            return 0, 0
-    except (FileNotFoundError, json.JSONDecodeError, OSError):
-        return 0, 0
-    try:
-        users = [u for u in sorted(os.listdir(root))
-                 if os.path.isdir(os.path.join(root, u)) and not LEGACY_ARCHIVED_RE.match(u)
-                 and (only is None or u in only)]
-    except OSError:
-        return 0, 0
-    on_disk = {}        # user → {文件名: 字节数}
-    truth = {}          # (user, 文件名) → 原始 md5:重新编码过的文件,以账本为准(现算只会得到转码后字节的 md5)
-    for user in users:
-        on_disk[user] = {}
-        ledger = originals.load(os.path.join(root, user))
+    with advisory_lock(path):
         try:
-            with os.scandir(os.path.join(root, user)) as it:
-                for e in it:
-                    if is_media_file(e.name) and e.is_file():
-                        size = on_disk[user][e.name] = e.stat().st_size
-                        ident = ledger.identity(e.name, size) if ledger else None
-                        if ident:
-                            truth[(user, e.name)] = ident[0]
+            index = json.loads(read_text_retry(path, encoding='utf-8'))
+            if not isinstance(index, dict):
+                return 0, 0
+        except (FileNotFoundError, json.JSONDecodeError, UnicodeDecodeError, OSError):
+            return 0, 0
+        try:
+            users = [u for u in sorted(os.listdir(root))
+                     if os.path.isdir(os.path.join(root, u)) and not LEGACY_ARCHIVED_RE.match(u)
+                     and (only is None or u in only)]
         except OSError:
-            continue
-
-    def stale(md5, user, name):
-        if not is_media_file(name):
-            return True
-        if user not in on_disk:
-            # 没扫到的目录:限定了范围时不归这次管;全库模式下说明目录已不存在(或是旧版归档目录)
-            return only is None
-        if name not in on_disk[user]:
-            return True
-        if truth.get((user, name), md5) != md5:
-            return True     # 重新编码过的文件登记在了别的 md5 下(比如被当成普通文件现算过):以账本为准
-        return md5 == EMPTY_MD5 and on_disk[user][name] > 0
-
-    dropped = 0
-    indexed = set()
-    for md5 in list(index):
-        entries = index[md5]
-        if not isinstance(entries, list):
-            continue
-        kept = []
-        for m in entries:
-            user, name = (m.get('user'), m.get('file') or '') if isinstance(m, dict) else (None, '')
-            if stale(md5, user, name):
-                dropped += 1
-                continue
-            kept.append(m)
-            indexed.add((user, name))
-        if kept:
-            index[md5] = kept
-        else:
-            del index[md5]
-    added = 0
-    for user in users:
-        for name in sorted(on_disk[user]):
-            if (user, name) in indexed:
-                continue
+            return 0, 0
+        on_disk = {}        # user → {文件名: 字节数}
+        truth = {}          # (user, 文件名) → 原始 md5:重新编码过的文件,以账本为准(现算只会得到转码后字节的 md5)
+        for user in users:
+            on_disk[user] = {}
+            ledger = originals.load(os.path.join(root, user))
             try:
-                digest = truth.get((user, name)) or file_md5(os.path.join(root, user, name))
+                with os.scandir(os.path.join(root, user)) as it:
+                    for e in it:
+                        if is_media_file(e.name) and e.is_file():
+                            size = on_disk[user][e.name] = e.stat().st_size
+                            ident = ledger.identity(e.name, size) if ledger else None
+                            if ident:
+                                truth[(user, e.name)] = ident[0]
             except OSError:
                 continue
-            index.setdefault(digest, []).append({'user': user, 'file': name})
-            added += 1
-    if added or dropped:
-        try:
-            write_index(path, index)
-        except OSError as e:
-            logger.warning(f'去重索引写回失败: {e}')
-            return 0, 0
-    return added, dropped
+
+        def stale(md5, user, name):
+            if not is_media_file(name):
+                return True
+            if user not in on_disk:
+                # 没扫到的目录:限定了范围时不归这次管;全库模式下说明目录已不存在(或是旧版归档目录)
+                return only is None
+            if name not in on_disk[user]:
+                return True
+            if truth.get((user, name), md5) != md5:
+                return True     # 重新编码过的文件登记在了别的 md5 下(比如被当成普通文件现算过):以账本为准
+            return md5 == EMPTY_MD5 and on_disk[user][name] > 0
+
+        dropped = 0
+        indexed = set()
+        for md5 in list(index):
+            entries = index[md5]
+            if not isinstance(entries, list):
+                continue
+            kept = []
+            for m in entries:
+                user, name = (m.get('user'), m.get('file') or '') if isinstance(m, dict) else (None, '')
+                if stale(md5, user, name):
+                    dropped += 1
+                    continue
+                kept.append(m)
+                indexed.add((user, name))
+            if kept:
+                index[md5] = kept
+            else:
+                del index[md5]
+        added = 0
+        for user in users:
+            for name in sorted(on_disk[user]):
+                if (user, name) in indexed:
+                    continue
+                try:
+                    digest = truth.get((user, name)) or file_md5(os.path.join(root, user, name))
+                except OSError:
+                    continue
+                index.setdefault(digest, []).append({'user': user, 'file': name})
+                added += 1
+        if added or dropped:
+            try:
+                write_index(path, index)
+            except OSError as e:
+                logger.warning(f'去重索引写回失败: {e}')
+                return 0, 0
+        return added, dropped

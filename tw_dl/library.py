@@ -14,6 +14,7 @@ import struct
 from datetime import date, timedelta
 
 from . import originals
+from .atomic import atomic_write_json
 from .dedup import is_media_file, prune_index
 from .filters import FILTERED_DIRNAME, decide, decide_video, image_size, video_needs_text
 from .logger import logger
@@ -178,9 +179,7 @@ def _load_text_cache(user_dir):
 def _save_text_cache(user_dir, cache):
     path = os.path.join(user_dir, TEXT_CACHE_FILENAME)
     try:
-        with open(path + '.tmp', 'w', encoding='utf-8') as f:
-            json.dump(cache, f, ensure_ascii=False, indent=1)
-        os.replace(path + '.tmp', path)
+        atomic_write_json(path, cache, indent=1)
     except OSError as e:
         logger.warning(f'推文正文缓存写入失败 {path}: {e}')
 

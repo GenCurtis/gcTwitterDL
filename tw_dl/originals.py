@@ -17,6 +17,7 @@ import os
 import shutil
 import time
 
+from .atomic import atomic_replace, unique_tmp_path
 from .logger import logger
 
 LEDGER_FILENAME = '_originals.json'
@@ -136,19 +137,20 @@ class Ledger:
         if self._readonly:
             raise LedgerError(f'{self.path} 读取失败过,不能在它上面写(会覆盖掉里面的原始指纹)')
         os.makedirs(self.user_dir, exist_ok=True)
-        tmp = self.path + '.tmp'
+        tmp = unique_tmp_path(self.path)
         with open(tmp, 'w', encoding='utf-8') as f:
             json.dump({'version': VERSION, 'files': self.files, 'kept': self.kept}, f, ensure_ascii=False, indent=1)
             f.flush()
             os.fsync(f.fileno())
         if os.path.exists(self.path):
             backup = os.path.join(self.user_dir, BACKUP_FILENAME)
+            backup_tmp = unique_tmp_path(backup)
             try:
-                shutil.copyfile(self.path, backup + '.tmp')
-                os.replace(backup + '.tmp', backup)
+                shutil.copyfile(self.path, backup_tmp)
+                atomic_replace(backup_tmp, backup)
             except OSError as e:
                 logger.warning(f'账本备份失败(继续写新版): {e}')
-        os.replace(tmp, self.path)
+        atomic_replace(tmp, self.path)
         self._dirty = False
 
 

@@ -6,17 +6,13 @@ import json
 import os
 from types import SimpleNamespace
 
-import pytest
-
-import pytest
-
 import sync_down
 from tw_dl.progress import (EventCollector, MediaEvent, RunEvent, RunStats, UserEvent, emit)
 from tw_dl.downloader import download_many
 from tw_dl.sync_report import ReportCollector, SyncReport, UserOutcome
 
-from test_sync_down import FakeAPI, _media_raw, _state, _read_state
-from test_sync_down import env  # noqa: F401  复用 sync_down 的隔离 fixture
+from test_sync_down import FakeAPI, _media_raw, _state
+from test_sync_down import env  # noqa: GCTW005  复用 sync_down 的隔离 fixture
 
 
 # ---------- RunStats ----------

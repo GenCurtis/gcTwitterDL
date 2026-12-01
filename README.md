@@ -543,11 +543,12 @@ _filter = ""        # 高级搜索:在 https://x.com/search-advanced 组装条�
 main.py         主入口:按 settings.json 下载指定用户的媒体(含转推/Highlights/Likes)
 sync_down.py    增量拉取 + 用户名单/别名组/状态注册表管理 + 交互式菜单
 scripts/        tag_down / reply_down / text_down / profile_down / transaction_generate / csv_migrate
-tw_dl/          公共包:api / transaction / downloader / config / csv_writer / md_writer / cache / state / dedup / utils / logger
+                lint_repo(AST 架构与领域门禁 GCTW001..010)/ bench_telemetry(堆内存与多进程遥测)/ gate(一键全量门禁)
+tw_dl/          公共包:api / transaction / atomic / downloader / config / csv_writer / md_writer / cache / state / dedup / utils / logger
                 progress(进度事件)/ sync_report(增量结果)
                 filters(表情包与视频规则)/ rename(改名迁移)/ alts(小号发现)/ library(存量库整理与完整性检查)
                 transcode(AV1 与 WebP 存量压缩)/ originals(重编码原始指纹账本)
-tests/          pytest 纯逻辑测试(无网络):python -m pytest tests
+tests/          pytest 纯逻辑与并发压测套件(无网络):python scripts/gate.py (或 python -m pytest tests)
 settings.template.json / users.template.json   配置模板(复制为真实配置后填写)
 ```
 

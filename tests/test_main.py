@@ -2,7 +2,6 @@
 # main() 全流程测试(API 全 mock):多用户状态复位回归、封号归档、注销、配额中断
 import glob
 import os
-import shutil
 
 import pytest
 
@@ -904,7 +903,7 @@ def test_autosync_start_stamp_new_filename_format(tmp_path):
     # R10 回归:新文件名(-vid0/-img0)下 autoSync 起点 = 最新媒体文件日期,而非 1990 兜底全量重拉
     (tmp_path / '2026-08-14 15-28-2088165769360376106-vid0.mp4').write_bytes(b'x')
     (tmp_path / '2026-08-16 17-50-2088926441757118802-vid0.mp4').write_bytes(b'y')
-    (tmp_path / '2026-08-16 21-00-07.csv').write_text('a')
+    (tmp_path / '2026-08-16 21-00-07.csv').write_text('a', encoding='utf-8')
     assert M._autosync_start_stamp(str(tmp_path), M.backup_stamp) == M.time2stamp('2026-08-16')
 
 
@@ -916,7 +915,7 @@ def test_autosync_start_stamp_old_format_compat(tmp_path):
 
 def test_autosync_start_stamp_fallback_without_media(tmp_path):
     # 目录为空/无媒体文件 → 兜底(全量语义不变)
-    (tmp_path / 'u1-2026-08-16_21-00-07.csv').write_text('a')
+    (tmp_path / 'u1-2026-08-16_21-00-07.csv').write_text('a', encoding='utf-8')
     assert M._autosync_start_stamp(str(tmp_path), M.backup_stamp) == M.backup_stamp
     assert M._autosync_start_stamp(str(tmp_path / 'missing'), M.backup_stamp) == M.backup_stamp
 

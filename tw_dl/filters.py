@@ -314,6 +314,8 @@ def _jpeg_size(f):
         if len(seg) < 2:
             return None
         length = struct.unpack('>H', seg)[0]
+        if length < 2:
+            return None             # JPEG 段长度含自身 2 字节,小于 2 属于损坏头(禁止负向 seek 误读后续字节)
         if 0xC0 <= marker <= 0xCF and marker not in (0xC4, 0xC8, 0xCC):
             data = f.read(5)
             if len(data) < 5:

@@ -8,11 +8,14 @@
 # 反向约束(同样重要):读盘失败时**绝不能**让内存态退化后再写回。
 # 「读不到 → 内存变空 → 下次 add 把空名单写回磁盘」会抹掉整份名单,
 # 所以 _load_json 回报 ok 标志,读失败保留原名单(_load),写盘前还有一道闸(_users_writable)。
+import hashlib
 import json
 import os
 import re
+import threading
 from pathlib import Path
 
+from .atomic import advisory_lock, atomic_write_json, read_bytes_retry, read_text_retry
 from .utils import time2stamp
 from .logger import logger
 from .filters import REPLY_MODES, parse_video_rules
@@ -81,7 +84,25 @@ class Config:
         self._users_ok = False
         self._settings_ok = False
         self._users_sig = None      # (路径, 文件签名):上次读/写名单文件时它的样子,用来发现别的进程的改动
+        self._tls = threading.local()
+        self._start_stamp = 655028357000
         self._load()
+
+    @property
+    def start_stamp(self):
+        return getattr(self._tls, 'start_stamp', self._start_stamp)
+
+    @start_stamp.setter
+    def start_stamp(self, value):
+        self._start_stamp = value
+        self._tls.start_stamp = value
+
+    def bind_thread_start_stamp(self, value):
+        """绑定当前执行线程的有效拉取起点毫秒戳:主线程同步可读属性,工作线程仅写 threading.local(),
+        保证多线程并发调用 main() 时各用户起点严格隔离互不串扰。"""
+        if threading.current_thread() is threading.main_thread():
+            self._start_stamp = value
+        self._tls.start_stamp = value
 
     def _load(self):
         self.raw, self._settings_ok = self._load_json(self.settings_path)
@@ -172,16 +193,15 @@ class Config:
         返回 (data, ok):ok=False 表示读取失败或顶层不是对象。调用方据此判断「本次配置不可信」,
         保留旧内存态 —— 而不是拿空 dict 覆盖后再被下一次写盘写回文件(会丢整份名单)。"""
         try:
-            with open(path, 'r', encoding='utf-8') as f:
-                data = json.load(f)
+            text = read_text_retry(path, encoding='utf-8')
+            data = json.loads(text)
             if not isinstance(data, dict):
                 logger.warning(f'{path} 顶层不是对象(得到 {type(data).__name__}),已忽略该文件')
                 return {}, False
             return data, True
         except json.JSONDecodeError as e:
             try:
-                with open(path, 'r', encoding='utf-8') as f:
-                    text = f.read()
+                text = read_text_retry(path, encoding='utf-8')
                 fixed = text.replace('\\', '/')
                 data = json.loads(fixed)
                 if not isinstance(data, dict):
@@ -250,16 +270,14 @@ class Config:
 
     def save_users(self):
         """原子写回 users.json(CLI 的 add/remove/alias 使用);保留 *_info 注释键"""
-        tmp = self.users_path + '.tmp'
-        with open(tmp, 'w', encoding='utf-8') as f:
-            json.dump(self.users_raw, f, ensure_ascii=False, indent=2)
-        os.replace(tmp, self.users_path)
+        atomic_write_json(self.users_path, self.users_raw, indent=2)
         self._users_sig = (self.users_path, self._users_signature())
 
     def _users_signature(self):
         try:
             st = os.stat(self.users_path)
-            return st.st_mtime_ns, st.st_size
+            digest = hashlib.md5(read_bytes_retry(self.users_path)).digest() if st.st_size < (1 << 20) else b''
+            return st.st_mtime_ns, st.st_size, digest
         except OSError:
             return None
 
@@ -290,49 +308,52 @@ class Config:
     def add_users(self, names):
         """加入名单(去重、去空白);返回实际新增的用户名列表(写盘失败或读盘失败时返回空)。
         写盘后同步内存态:新增用户本进程立即可见(sync/list 无需重启)"""
-        self.refresh_users_if_changed()
-        lst = self.user_list
-        added = []
-        for n in names:
-            n = str(n).strip()
-            if n and n not in lst:
-                lst.append(n)
-                added.append(n)
-        if not added:
-            return added
-        if not self._users_writable():
-            return []
-        prev = self.users_raw.get('user_lst', _MISSING)
-        self.users_raw['user_lst'] = lst
-        return added if self._commit_users('user_lst', prev) else []
+        with advisory_lock(self.users_path):
+            self.refresh_users_if_changed()
+            lst = self.user_list
+            added = []
+            for n in names:
+                n = str(n).strip()
+                if n and n not in lst:
+                    lst.append(n)
+                    added.append(n)
+            if not added:
+                return added
+            if not self._users_writable():
+                return []
+            prev = self.users_raw.get('user_lst', _MISSING)
+            self.users_raw['user_lst'] = lst
+            return added if self._commit_users('user_lst', prev) else []
 
     def remove_users(self, names):
         """从名单移除;返回实际移除的用户名列表(写盘失败或读盘失败时返回空)。写盘后同步内存态"""
-        self.refresh_users_if_changed()
-        lst = self.user_list
-        removed = [str(n).strip() for n in names if str(n).strip() in lst]
-        if not removed:
-            return removed
-        if not self._users_writable():
-            return []
-        prev = self.users_raw.get('user_lst', _MISSING)
-        self.users_raw['user_lst'] = [u for u in lst if u not in removed]
-        return removed if self._commit_users('user_lst', prev) else []
+        with advisory_lock(self.users_path):
+            self.refresh_users_if_changed()
+            lst = self.user_list
+            removed = [str(n).strip() for n in names if str(n).strip() in lst]
+            if not removed:
+                return removed
+            if not self._users_writable():
+                return []
+            prev = self.users_raw.get('user_lst', _MISSING)
+            self.users_raw['user_lst'] = [u for u in lst if u not in removed]
+            return removed if self._commit_users('user_lst', prev) else []
 
     def set_alias(self, group, members):
         """设置别名组(组名 -> 成员列表);组名/成员去空白。返回组成员列表(失败时返回空)。
         写盘后同步内存态;alias 键缺失时自动补建(旧文件可能没这个键)"""
         members = [str(m).strip() for m in members if str(m).strip()]
-        self.refresh_users_if_changed()
-        if not self._users_writable():
-            return []
-        if not isinstance(self.users_raw.get('alias'), dict):
-            self.users_raw['alias'] = {}
-        prev = self.users_raw['alias']
-        # 复制后再改:prev 必须保持未被修改,否则回滚还原不回来
-        self.users_raw['alias'] = dict(prev)
-        self.users_raw['alias'][group] = members
-        return members if self._commit_users('alias', prev) else []
+        with advisory_lock(self.users_path):
+            self.refresh_users_if_changed()
+            if not self._users_writable():
+                return []
+            if not isinstance(self.users_raw.get('alias'), dict):
+                self.users_raw['alias'] = {}
+            prev = self.users_raw['alias']
+            # 复制后再改:prev 必须保持未被修改,否则回滚还原不回来
+            self.users_raw['alias'] = dict(prev)
+            self.users_raw['alias'][group] = members
+            return members if self._commit_users('alias', prev) else []
 
     def rename_user(self, old, new):
         """改名迁移:名单与别名组里把 old 换成 new(new 已在其中则只去掉 old,不留重复)。
@@ -345,34 +366,35 @@ class Config:
                     out.append(n)
             return out
 
-        self.refresh_users_if_changed()
-        lst = self.user_list
-        new_lst = swap(lst)
-        prev_lst = self.users_raw.get('user_lst', _MISSING)
-        prev_alias = self.users_raw.get('alias', _MISSING)
-        new_alias = prev_alias
-        if isinstance(prev_alias, dict):
-            new_alias = {g: (swap(ms) if isinstance(ms, list) else ms) for g, ms in prev_alias.items()}
-        if new_lst == lst and new_alias == prev_alias:
-            return True
-        if not self._users_writable():
-            return False
-        self.users_raw['user_lst'] = new_lst
-        if isinstance(new_alias, dict):
-            self.users_raw['alias'] = new_alias
-        try:
-            self.save_users()
-        except OSError as e:
-            for key, prev in (('user_lst', prev_lst), ('alias', prev_alias)):
-                if prev is _MISSING:
-                    self.users_raw.pop(key, None)
-                else:
-                    self.users_raw[key] = prev
+        with advisory_lock(self.users_path):
+            self.refresh_users_if_changed()
+            lst = self.user_list
+            new_lst = swap(lst)
+            prev_lst = self.users_raw.get('user_lst', _MISSING)
+            prev_alias = self.users_raw.get('alias', _MISSING)
+            new_alias = prev_alias
+            if isinstance(prev_alias, dict):
+                new_alias = {g: (swap(ms) if isinstance(ms, list) else ms) for g, ms in prev_alias.items()}
+            if new_lst == lst and new_alias == prev_alias:
+                return True
+            if not self._users_writable():
+                return False
+            self.users_raw['user_lst'] = new_lst
+            if isinstance(new_alias, dict):
+                self.users_raw['alias'] = new_alias
+            try:
+                self.save_users()
+            except OSError as e:
+                for key, prev in (('user_lst', prev_lst), ('alias', prev_alias)):
+                    if prev is _MISSING:
+                        self.users_raw.pop(key, None)
+                    else:
+                        self.users_raw[key] = prev
+                self._apply_users()
+                logger.error(f'写入 {self.users_path} 失败,已撤销本次改名: {e}')
+                return False
             self._apply_users()
-            logger.error(f'写入 {self.users_path} 失败,已撤销本次改名: {e}')
-            return False
-        self._apply_users()
-        return True
+            return True
 
     def link_alias(self, primary, other):
         """把两个账号归入同一个别名组(同一个人的大小号/新旧号):

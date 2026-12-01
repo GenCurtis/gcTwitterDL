@@ -10,7 +10,7 @@ def _user_dir(tmp_path, name='u1'):
     d = tmp_path / name
     d.mkdir()
     (d / '1.jpg').write_bytes(b'img')
-    (d / 'notes.md').write_text('# content')
+    (d / 'notes.md').write_text('# content', encoding='utf-8')
     return d
 
 

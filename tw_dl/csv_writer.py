@@ -28,8 +28,13 @@ class CsvWriter:
 
     def write(self, row):
         if self.stamp_index is not None:
-            row[self.stamp_index] = stamp2time(row[self.stamp_index])
-        self.writer.writerow(row)
+            out = list(row)
+            val = out[self.stamp_index]
+            if isinstance(val, (int, float)):
+                out[self.stamp_index] = stamp2time(val)
+            self.writer.writerow(out)
+        else:
+            self.writer.writerow(row)
 
     def close(self):
         self.f.close()

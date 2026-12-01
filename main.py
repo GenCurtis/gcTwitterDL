@@ -3,7 +3,6 @@ import time
 import asyncio
 import os
 import sys
-import json
 from datetime import datetime
 
 sys.path.append('.')
@@ -451,6 +450,11 @@ def download_control(_user_info, api, csv_file, md_file, cache_data, redo=None):
                 _user_info.count += len(photo_lst)      # 更新计数
             return True
         finally:
+            if cache_data and hasattr(cache_data, 'flush'):
+                try:
+                    cache_data.flush()  # 下载缓存落盘已节流,结束时统一刷盘消除 O(N^2) 重写
+                except OSError as e:
+                    logger.warning(f'下载缓存写盘失败: {e}')
             if dedup:
                 try:
                     dedup.flush()   # 索引落盘是节流的,结束时把攒下的登记写盘
@@ -598,7 +602,7 @@ def main(_user_info):
         )
         md_file = MdWriter(_path, _user_info.name, _user_info.screen_name,
                            config.time_range, config.has_likes, config.media_count_limit) if config.md_output else None
-        cache_data = DownloadCache(_path) if config.down_log else None
+        cache_data = DownloadCache(_path, persist_interval=2.0) if config.down_log else None
 
         if config.autoSync and not config.has_likes:
             # likes 模式除外:Likes 时间线按「点赞时间」排序,而过滤比的是「推文发布时间」——
@@ -612,9 +616,10 @@ def main(_user_info):
             # 注意:必须显式赋值 backup_stamp,不能靠「跳过这一段」——
             # config 是单例,start_stamp 会被上一个用户改写,跳过就等于继承别人的起点。
             # rescan_since:只为修坏文件而重扫时,调用方给出「翻到哪一天就够了」(见 library.RedoPlan.since)
-            config.start_stamp = ((_user_info.rescan_since or backup_stamp) if _user_info.rescan
-                                  else _autosync_start_stamp(_user_info.save_path,
-                                                             backup_stamp))
+            effective_start = ((_user_info.rescan_since or backup_stamp) if _user_info.rescan
+                               else _autosync_start_stamp(_user_info.save_path,
+                                                          backup_stamp))
+            config.bind_thread_start_stamp(effective_start)
 
         ok = download_control(_user_info, api, csv_file, md_file, cache_data, redo)
 

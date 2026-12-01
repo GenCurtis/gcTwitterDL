@@ -1353,7 +1353,7 @@ def test_build_dup_report(tmp_path):
     (tmp_path / 'u1' / 'a.jpg').write_bytes(b'content-a')
     (tmp_path / 'u1' / 'b.jpg').write_bytes(b'content-b')
     (tmp_path / 'u2' / 'c.jpg').write_bytes(b'content-a')  # 与 u1/a.jpg 重复
-    (tmp_path / 'u1' / 'meta.csv').write_text('x')
+    (tmp_path / 'u1' / 'meta.csv').write_text('x', encoding='utf-8')
     (tmp_path / 'u1' / '_suspended.txt').write_text('状态: suspended', encoding='utf-8')  # 标记文件不参与扫描
 
     rep = sync_down.build_dup_report(str(tmp_path), {})
