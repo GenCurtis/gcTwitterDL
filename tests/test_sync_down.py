@@ -483,31 +483,55 @@ def test_recheck_no_records(env, capsys):
     assert '没有待复查' in capsys.readouterr().out
 
 
-def test_recheck_revives_user(env, capsys):
-    # 复活 → 清状态、刷新昵称、保留 latest_media_id(增量续传)、删标记文件。
+def test_recheck_revives_user(env, monkeypatch, capsys):
+    # 复活 → 清状态、刷新昵称、保留 latest_media_id 进入紧随其后的增量拉取、删标记文件。
     # 登记过数字 ID 的按 ID 复查:ID 是账号的身份,复活后不会变(用户名才会变)
     _state(env, {'u1': {'rest_id': '123', 'latest_media_id': 500, 'name': '旧昵称',
                         'status': 'suspended', 'status_at': '2026-08-01 00:00:00'}})
     (env / 'u1').mkdir()
     (env / 'u1' / '_suspended.txt').write_text('状态: suspended', encoding='utf-8')
-    FakeAPI.payloads = [_media_raw_user(900, rest_id='123', screen_name='u1', name='新昵称')]
+    FakeAPI.payloads = [
+        _media_raw_user(900, rest_id='123', screen_name='u1', name='新昵称'),
+        _media_raw_user(900, rest_id='123', screen_name='u1', name='新昵称'),
+    ]
+    baseline_before_pull = []
+
+    def fake_main(ui):
+        baseline_before_pull.append(_read_state(env)['u1']['latest_media_id'])
+        ui.complete = True
+        return True
+
+    monkeypatch.setattr(sync_down, 'main', fake_main)
     sync_down._cmd_recheck()
     st = _read_state(env)['u1']
     assert 'status' not in st and 'status_at' not in st
     assert st['rest_id'] == '123' and st['name'] == '新昵称'
-    assert st['latest_media_id'] == 500  # 关键:续传字段保留(复查不动基线)
+    assert baseline_before_pull == [500]  # 关键:复查阶段不动基线,进入拉取时仍是 500
+    assert st['latest_media_id'] == 900   # 立即增量拉取完成后推进到 900
     assert not (env / 'u1' / '_suspended.txt').exists()
     assert '已复活' in capsys.readouterr().out
 
 
-def test_recheck_without_rest_id_uses_screen_name(env, capsys):
-    # 旧版归档迁移来的登记没有数字 ID:只能按用户名查,查到后把 ID 记下来
+def test_recheck_without_rest_id_uses_screen_name(env, monkeypatch, capsys):
+    # 旧版归档迁移来的登记没有数字 ID(且无本地冲突文件):按用户名查到后记下 ID 并立即增量拉取
     _state(env, {'u1': {'latest_media_id': 500, 'status': 'suspended', 'status_at': '2026-08-01 00:00:00'}})
-    FakeAPI.payloads = [_user_raw(rest_id='999', name='新昵称')]
+    FakeAPI.payloads = [
+        _user_raw(rest_id='999', name='新昵称'),
+        _media_raw_user(600, rest_id='999', screen_name='u1', name='新昵称'),
+    ]
+    pulled = []
+
+    def fake_main(ui):
+        assert _read_state(env)['u1']['latest_media_id'] == 500
+        pulled.append(ui.screen_name)
+        ui.complete = True
+        return True
+
+    monkeypatch.setattr(sync_down, 'main', fake_main)
     sync_down._cmd_recheck()
     st = _read_state(env)['u1']
-    assert 'status' not in st
-    assert st['rest_id'] == '999' and st['name'] == '新昵称' and st['latest_media_id'] == 500
+    assert pulled == ['u1'] and 'status' not in st
+    assert st['rest_id'] == '999' and st['name'] == '新昵称' and st['latest_media_id'] == 600
 
 
 def test_recheck_still_suspended(env, capsys):
@@ -521,13 +545,29 @@ def test_recheck_still_suspended(env, capsys):
     assert '仍处于 suspended' in capsys.readouterr().out
 
 
-def test_recheck_filtered_by_users(env, capsys):
+def test_recheck_filtered_by_users(env, monkeypatch, capsys):
     _state(env, {'u1': {'status': 'suspended'}, 'u2': {'status': 'not_found'}})
-    FakeAPI.payloads = [_user_raw(rest_id='9', name='n')]  # 只查 u1
+    FakeAPI.payloads = [
+        _user_raw(rest_id='9', name='n'),
+        _media_raw_user(100, rest_id='9', screen_name='u1', name='n'),
+    ]  # 只查并拉 u1
+    pulled = []
+    monkeypatch.setattr(sync_down, 'main', lambda ui: pulled.append(ui.screen_name) or True)
     sync_down._cmd_recheck(['u1'])
     st = _read_state(env)
+    assert pulled == ['u1']
     assert 'status' not in st['u1']
     assert st['u2']['status'] == 'not_found'  # u2 未被触碰
+
+
+def test_recheck_no_sync_flag_restores_without_pulling(env, monkeypatch):
+    _state(env, {'u1': {'rest_id': '123', 'latest_media_id': 500, 'status': 'suspended'}})
+    FakeAPI.payloads = [_media_raw_user(900, rest_id='123', screen_name='u1')]
+    monkeypatch.setattr(sync_down, 'main', lambda ui: pytest.fail('--no-sync 不应触发拉取'))
+    monkeypatch.setattr('sys.argv', ['sync_down.py', 'recheck', '--no-sync'])
+    sync_down._main_cli()
+    st = _read_state(env)['u1']
+    assert 'status' not in st and st['latest_media_id'] == 500
 
 
 def test_cmd_migrate_archive(env, capsys):
@@ -1660,14 +1700,25 @@ def test_recheck_private_account_still_not_followed(env, capsys):
     assert '仍处于 protected' in capsys.readouterr().out
 
 
-def test_recheck_private_account_revives_once_followed(env, capsys):
-    # 关注并通过之后时间线看得到了:恢复追踪,保留增量续传的起点
+def test_recheck_private_account_revives_once_followed(env, monkeypatch, capsys):
+    # 关注并通过之后时间线看得到了:恢复追踪,保留增量续传起点并立即增量拉取
     _state(env, {'u1': {'rest_id': '123', 'latest_media_id': 500,
                         'status': 'protected', 'status_at': '2026-08-01 00:00:00'}})
-    FakeAPI.payloads = [_media_raw_user(700, rest_id='123', screen_name='u1')]
+    FakeAPI.payloads = [
+        _media_raw_user(700, rest_id='123', screen_name='u1'),
+        _media_raw_user(700, rest_id='123', screen_name='u1'),
+    ]
+    seen_prev = []
+
+    def fake_main(ui):
+        seen_prev.append(_read_state(env)['u1']['latest_media_id'])
+        ui.complete = True
+        return True
+
+    monkeypatch.setattr(sync_down, 'main', fake_main)
     sync_down._cmd_recheck()
     st = _read_state(env)['u1']
-    assert 'status' not in st and st['latest_media_id'] == 500
+    assert 'status' not in st and seen_prev == [500] and st['latest_media_id'] == 700
     assert '已复活' in capsys.readouterr().out
 
 
@@ -1687,7 +1738,7 @@ def test_recheck_keeps_label_when_confirmation_fails(env):
     assert _read_state(env)['u1']['status'] == 'protected'
 
 
-def test_recheck_by_name_for_entry_without_rest_id(env, capsys):
+def test_recheck_by_name_for_entry_without_rest_id(env, monkeypatch, capsys):
     # 没登记过数字 ID 的条目按用户名查:是私密账号 → 看时间线能不能访问
     _state(env, {'u1': {'status': 'suspended', 'status_at': 'x'}})
     FakeAPI.payloads = [_private_user_raw(rest_id='55'), _media_raw(None, 'UserUnavailable')]
@@ -1697,10 +1748,16 @@ def test_recheck_by_name_for_entry_without_rest_id(env, capsys):
     assert '不是封号' in capsys.readouterr().out
 
     _state(env, {'u1': {'status': 'protected', 'status_at': 'x'}})
-    FakeAPI.payloads = [_private_user_raw(rest_id='55'), _media_raw_user(700, rest_id='55', screen_name='u1')]
+    FakeAPI.payloads = [
+        _private_user_raw(rest_id='55'),
+        _media_raw_user(700, rest_id='55', screen_name='u1'),
+        _media_raw_user(700, rest_id='55', screen_name='u1'),
+    ]
+    pulled = []
+    monkeypatch.setattr(sync_down, 'main', lambda ui: pulled.append(ui.screen_name) or True)
     sync_down._cmd_recheck()
     st = _read_state(env)['u1']
-    assert 'status' not in st and st['rest_id'] == '55'
+    assert pulled == ['u1'] and 'status' not in st and st['rest_id'] == '55'
 
 
 def test_list_explains_protected(env, capsys):

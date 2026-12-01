@@ -33,11 +33,13 @@ import argparse
 import asyncio
 import re
 from collections import defaultdict
+from datetime import datetime
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 
 from tw_dl.config import config
 from tw_dl.api import TwitterAPI, RateLimitError, AuthError, TwitterAPIError
+from tw_dl.cache import DownloadCache
 from tw_dl import state as tw_state
 from tw_dl.progress import RunEvent, UserEvent
 from tw_dl.sync_report import ReportCollector, SyncReport, UserOutcome
@@ -48,7 +50,8 @@ from tw_dl import library
 from tw_dl.downloader import download_many
 from tw_dl.logger import logger
 from tw_dl.utils import (extract_latest_media_id, extract_profile, check_user_status, user_result, is_protected,
-                         unwrap_tweet, extract_user_names, extract_full_text)
+                         unwrap_tweet, extract_user_names, extract_full_text, time2stamp,
+                         snowflake_msecs, extract_user_created_msecs, extract_first_page_media_urls)
 from tw_dl.rename import migrate_handle
 from tw_dl.alts import find_alt_candidates, overlap_clusters, overlap_pairs
 from tw_dl.user_info import User_info
@@ -129,35 +132,87 @@ def save_state(state):
 GLOBAL_FAILURES = ('rate_limit', 'auth')
 
 
+def _probe_user_media_page(api, rest_id):
+    """1 次 UserMedia 请求 → (status, raw_data | None)。"""
+    # 注意:URL 含字面量 {"userId":...},必须用 replace 而非 format(format 会把它当字段解析而抛 KeyError)
+    url = USER_MEDIA_URL.replace('{rest_id}', str(rest_id))
+    try:
+        raw_data = api.get_json(url)
+    except RateLimitError:
+        print('API次数已超限')
+        return 'rate_limit', None
+    except AuthError as e:
+        print(f'侦测失败(认证): {e}')
+        return 'auth', None
+    except TwitterAPIError as e:
+        print(f'侦测失败: {e}')
+        return 'error', None
+    except Exception as e:
+        print(f'侦测失败(响应结构异常): {e}')
+        return 'error', None
+
+    kind, result = user_result(raw_data)
+    if kind != 'ok':
+        return kind, None
+    status = check_user_status(result)
+    if status != 'ok':
+        return status, None
+    return 'ok', raw_data
+
+
 def fetch_latest_media_id(api, rest_id):
     """1 次 UserMedia 调用 → (status, latest_media_id | None, profile | None)
     status: ok / suspended / not_found / gone / rate_limit / auth / error
     profile: 时间线主人当前的资料(用户名/昵称/简介/推数,见 utils.extract_profile)——
     同一次响应里顺带就有,不花额外的 API;没有媒体推文时为 None。"""
-    # 注意:URL 含字面量 {"userId":...},必须用 replace 而非 format(format 会把它当字段解析而抛 KeyError)
-    url = USER_MEDIA_URL.replace('{rest_id}', rest_id)
+    status, raw_data = _probe_user_media_page(api, rest_id)
+    if status != 'ok':
+        return status, None, None
+    return 'ok', extract_latest_media_id(raw_data), extract_profile(raw_data, rest_id)
+
+
+def _lookup_screen_name(api, user):
+    """按用户名查 UserByScreenName → (status, rest_id, name | None, counts | None, created_ms | None)"""
+    url = USER_INFO_URL.replace('{user}', user)
     try:
         raw_data = api.get_json(url)
     except RateLimitError:
         print('API次数已超限')
-        return 'rate_limit', None, None
+        return 'rate_limit', None, None, None, None
     except AuthError as e:
-        print(f'侦测失败(认证): {e}')
-        return 'auth', None, None
+        print(f'{user}: 侦测失败(认证): {e}')
+        return 'auth', None, None, None, None
     except TwitterAPIError as e:
-        print(f'侦测失败: {e}')
-        return 'error', None, None
+        print(f'{user}: 侦测失败: {e}')
+        return 'error', None, None, None, None
     except Exception as e:
-        print(f'侦测失败(响应结构异常): {e}')
-        return 'error', None, None
+        print(f'{user}: 侦测失败(响应结构异常): {e}')
+        return 'error', None, None, None, None
 
     kind, result = user_result(raw_data)
+    if kind == 'gone':
+        return 'not_found', None, None, None, None
     if kind != 'ok':
-        return kind, None, None
+        return 'error', None, None, None, None
     status = check_user_status(result)
     if status != 'ok':
-        return status, None, None
-    return 'ok', extract_latest_media_id(raw_data), extract_profile(raw_data, rest_id)
+        return status, None, None, None, None
+    try:
+        name, _ = extract_user_names(result)
+        if name is None:
+            raise KeyError('name')
+        legacy = result.get('legacy') or {}
+        counts = result.get('tweet_counts') or {}
+        # name 与两个推数顺带缓存:main.py 读此文件即可省掉自己的 UserByScreenName 调用,
+        # 且界面能显示真实的「总推数/含媒体推数」而不是「未知(缓存)」
+        return (('protected' if is_protected(result) else 'ok'),
+                result['rest_id'],
+                name,
+                (legacy.get('statuses_count', counts.get('statuses_count')),
+                 legacy.get('media_count', counts.get('media_count'))),
+                extract_user_created_msecs(result))
+    except (KeyError, TypeError):
+        return 'error', None, None, None, None
 
 
 def check_by_screen_name(api, user):
@@ -168,43 +223,8 @@ def check_by_screen_name(api, user):
 
     status = 'protected':账号正常、但是私密账号(锁推)。rest_id / 昵称 / 推数照样给出;
     看不看得到它的内容取决于登录的账号有没有关注它 —— 这要由媒体时间线说了算,调用方自己去确认。"""
-    url = USER_INFO_URL.replace('{user}', user)
-    try:
-        raw_data = api.get_json(url)
-    except RateLimitError:
-        print('API次数已超限')
-        return 'rate_limit', None, None, None
-    except AuthError as e:
-        print(f'{user}: 侦测失败(认证): {e}')
-        return 'auth', None, None, None
-    except TwitterAPIError as e:
-        print(f'{user}: 侦测失败: {e}')
-        return 'error', None, None, None
-    except Exception as e:
-        print(f'{user}: 侦测失败(响应结构异常): {e}')
-        return 'error', None, None, None
-
-    kind, result = user_result(raw_data)
-    if kind == 'gone':
-        return 'not_found', None, None, None
-    if kind != 'ok':
-        return 'error', None, None, None
-    status = check_user_status(result)
-    if status != 'ok':
-        return status, None, None, None
-    try:
-        name, _ = extract_user_names(result)
-        if name is None:
-            raise KeyError('name')
-        legacy = result.get('legacy') or {}
-        counts = result.get('tweet_counts') or {}
-        # name 与两个推数顺带缓存:main.py 读此文件即可省掉自己的 UserByScreenName 调用,
-        # 且界面能显示真实的「总推数/含媒体推数」而不是「未知(缓存)」
-        return ('protected' if is_protected(result) else 'ok'), result['rest_id'], name, (
-            legacy.get('statuses_count', counts.get('statuses_count')),
-            legacy.get('media_count', counts.get('media_count')))
-    except (KeyError, TypeError):
-        return 'error', None, None, None
+    status, rest_id, name, counts, _created_ms = _lookup_screen_name(api, user)
+    return status, rest_id, name, counts
 
 
 def unavailable_kind(api, user, rest_id, fallback='suspended'):
@@ -218,6 +238,9 @@ def unavailable_kind(api, user, rest_id, fallback='suspended'):
         return 'protected'
     if status in GLOBAL_FAILURES or status == 'error':
         return fallback
+    if status in ('ok', 'protected') and rid and str(rid) != str(rest_id):
+        print(f'{user}: 原账号(数字 ID {rest_id})仍不可用;注意当前 @{user} 已被另一账号(数字 ID {rid})注册 —— '
+              '已按数字 ID 隔离,不会拉取他人内容')
     return 'suspended'      # 按用户名查也是封号 / 用户名已经没人用 / 用户名现在是别人的
 
 
@@ -1192,7 +1215,6 @@ def _heal_by_rescan(root, users):
     """对这些用户做一次「只为修坏文件」的有界重扫:时间线只翻到最早那个坏文件的前一天,
     坏文件所在日期的媒体无视缓存重下,扫完后清掉剩下的坏文件(见 library.RedoPlan)。
     直接调用拉取流程,不改状态文件里的基线。会消耗 API(翻多少页取决于坏文件有多旧)。"""
-    from tw_dl.utils import time2stamp
     config.autoSync = True
     for user in users:
         plan = library.RedoPlan(os.path.join(root, user))
@@ -1930,24 +1952,132 @@ def _cmd_alias(group, members):
     print(f'别名组「{group}」: {saved}')
 
 
-def _cmd_recheck(users=None):
+_LOCAL_DAY_RE = re.compile(r'^(\d{4}-\d{2}-\d{2})')
+
+
+def _earliest_local_evidence_msecs(udir, files, rows, tweet_ids):
+    """本地目录最早一条媒体/推文证据的时间戳(毫秒);无任何记录返回 None。"""
+    stamps = []
+    if tweet_ids:
+        sf = snowflake_msecs(tweet_ids[0])
+        if sf is not None:
+            stamps.append(sf)
+    days = []
+    for name, _ in files:
+        m = _LOCAL_DAY_RE.match(name)
+        if m:
+            days.append(m.group(1))
+    for r in rows:
+        m = _LOCAL_DAY_RE.match(r.get('date') or '')
+        if m:
+            days.append(m.group(1))
+    if days:
+        try:
+            stamps.append(time2stamp(min(days)))
+        except ValueError:
+            pass
+    return min(stamps) if stamps else None
+
+
+def _verify_nameless_revival(api, user, entry, candidate_rest_id, candidate_created_ms, is_private=False):
+    """无缓存 rest_id 的封号/不存在条目按用户名查到活跃账号时,四层取证辨别「原主解封」与「同名被他人抢注」:
+      1) 命中已拦截过的 impostor_rest_id → 0 额外请求直接拦截
+      2) 候选账号建号时间晚于本地最早历史文件/推文,或晚于封号登记时间 → 0 额外请求直接拦截(新注册抢注号)
+      3) 本地有旧推文 ID → TweetDetail 反查作者:rest_id 一致则确认原主;显示封禁墓碑或归属另一账号则确证冒名顶替
+      4) 旧格式存量目录无推文 ID(或旧推全删)→ 无本地文件则放行;有历史文件则核对 UserMedia 首页媒体 URL 是否与
+         cache_data.log / CSV 重合,零重合则保守拦截防止陌生人内容混入原画师目录。
+    返回 (verdict, detail | None, profile | None),verdict ∈ {'ok', 'impostor', 'defer_protected', ...}。"""
+    cand_id = str(candidate_rest_id)
+    entry = entry or {}
+    if entry.get('impostor_rest_id') and str(entry['impostor_rest_id']) == cand_id:
+        return ('impostor',
+                entry.get('status_detail') or f'当前 @{user}(数字 ID {cand_id})此前已核实非原号主',
+                None)
+
+    udir = os.path.join(config.save_path, user)
+    files = library.media_files(udir)
+    rows = library.csv_rows(udir)
+    tweet_ids = recorded_tweet_ids(user)
+    has_local_history = bool(files or rows or tweet_ids)
+
+    if candidate_created_ms is not None:
+        earliest_ms = _earliest_local_evidence_msecs(udir, files, rows, tweet_ids)
+        if earliest_ms is not None and candidate_created_ms > earliest_ms + 2 * 86_400_000:
+            created_day = time.strftime('%Y-%m-%d', time.gmtime(candidate_created_ms / 1000))
+            earliest_day = time.strftime('%Y-%m-%d', time.localtime(earliest_ms / 1000))
+            return ('impostor',
+                    f'当前 @{user}(数字 ID {cand_id})建号于 {created_day},晚于本地最早存量记录({earliest_day}),系他人新注册同名账号',
+                    None)
+        if entry.get('status') == tw_state.STATUS_SUSPENDED and isinstance(entry.get('status_at'), str):
+            try:
+                status_ms = int(datetime.strptime(entry['status_at'], '%Y-%m-%d %H:%M:%S').timestamp() * 1000)
+                if candidate_created_ms > status_ms + 86_400_000:
+                    created_day = time.strftime('%Y-%m-%d', time.gmtime(candidate_created_ms / 1000))
+                    return ('impostor',
+                            f'当前 @{user}(数字 ID {cand_id})建号于 {created_day},晚于原账号封号时间({entry["status_at"][:10]}),系他人新注册同名账号',
+                            None)
+            except ValueError:
+                pass
+
+    if not has_local_history:
+        return 'ok', None, None
+
+    if tweet_ids:
+        trace = trace_user(api, user, max_lookups=3)
+        t_status = trace['status']
+        if t_status == 'found':
+            if str(trace['rest_id']) == cand_id:
+                return 'ok', '旧推文作者数字 ID 核对一致', None
+            real_sn, real_id = trace['screen_name'], trace['rest_id']
+            return ('impostor',
+                    f'本地旧推文属于 @{real_sn}(数字 ID {real_id}),而当前 @{user}(数字 ID {cand_id})系他人占用;'
+                    f'若要追踪原号主现用户名可执行 sync_down.py trace {user} --apply',
+                    None)
+        if t_status == 'suspended':
+            return ('impostor',
+                    f'本地旧推文仍显示原账号处于封禁状态,当前 @{user}(数字 ID {cand_id})系他人抢注',
+                    None)
+        if t_status in GLOBAL_FAILURES or t_status == 'error':
+            return t_status, None, None
+
+    s_media, raw_data = _probe_user_media_page(api, cand_id)
+    if s_media in GLOBAL_FAILURES or s_media == 'error':
+        return s_media, None, None
+    if s_media != 'ok':
+        if is_private and s_media == 'suspended':
+            return 'defer_protected', None, None
+        return s_media, None, None
+
+    remote_urls = extract_first_page_media_urls(raw_data)
+    cache_urls = {u.split('?')[0] for u in DownloadCache(udir).data if isinstance(u, str) and u}
+    csv_urls = {r['media_url'].split('?')[0] for r in rows if r.get('media_url')}
+    if remote_urls and (remote_urls & (cache_urls | csv_urls)):
+        return 'ok', '时间线媒体与本地历史缓存吻合', extract_profile(raw_data, cand_id)
+    return ('impostor',
+            f'本地存有历史文件,但无旧推文凭据且当前 @{user}(数字 ID {cand_id})时间线媒体与本地记录无重合,'
+            '无法确认系原号主,已拦截自动混库',
+            None)
+
+
+def _cmd_recheck(users=None, pull=True):
     """recheck [user...]:复查封号/注销/私密登记的账号是否恢复(每人 1 次查询;仍然不可用的再多 1 次,
     用来分清是封号还是私密账号 —— 以前登记成「封号」、其实是转成私密的,也借这一步纠正过来)。
-    登记过数字 ID 的按 ID 查(换了用户名复活也能认出来,并跟着改名),没有的才按用户名查。
-    私密账号要登录的那个 X 账号关注它并通过之后才算恢复。
-    复活 → 清除状态、更新 rest_id/name、保留 latest_media_id → 下次 sync 自动增量补拉封号期间内容。
-    建议配月度计划任务(脚本须写绝对路径,见文件头/README):schtasks ... /tr "python <绝对路径>/sync_down.py recheck" /sc MONTHLY"""
+    登记过数字 ID 的按 ID 查(换了用户名复活也能认出来,并跟着改名);没有数字 ID 的按用户名查后须经四层身份核验,
+    拦截「原号被封/改名后他人抢注同 ID」导致的串号混库。
+    全部账号复查完毕后,默认(pull=True)立即对所有确认复活的账号执行增量拉取。"""
     state = load_state()
     inactive = dict(tw_state.inactive_entries(state))
     if users:
         inactive = {u: e for u, e in inactive.items() if u in users}
     if not inactive:
         print('没有待复查的封号/注销记录')
-        return
+        return None
     if not config.cookie or 'ct0=' not in config.cookie:
         print('请先在 settings.json 配置 cookie(auth_token 与 ct0)')
-        return
+        return None
     print(f'==== 复活检测: {len(inactive)} 个登记账号,每人 1~2 次查询 ====')
+    revived = []
+    aborted_global = None
     api = TwitterAPI(config.cookie, config.proxies)
     try:
         for u in inactive:
@@ -1966,22 +2096,45 @@ def _cmd_recheck(users=None):
                     status = unavailable_kind(api, u, rid,
                                               fallback=was if was in ('suspended', 'protected') else 'suspended')
             else:
-                status, rest_id, name, counts = check_by_screen_name(api, u)
-                if status == 'protected':
-                    # 私密账号:登录的账号关注了它(并已通过)时间线才看得到,看得到才算恢复
-                    s2, _latest, profile = fetch_latest_media_id(api, rest_id)
-                    if s2 == 'ok' or s2 in GLOBAL_FAILURES:
-                        status = s2
-                    _absorb_profile(state, u, rest_id, name, counts, None)     # 数字 ID 记下来,下次按 ID 查
+                status, rest_id, name, counts, created_ms = _lookup_screen_name(api, u)
+                if status in ('ok', 'protected'):
+                    verdict, detail, v_profile = _verify_nameless_revival(
+                        api, u, state[u], rest_id, created_ms, is_private=(status == 'protected'))
+                    if verdict == 'impostor':
+                        entry = state[u]
+                        entry['status'] = was
+                        entry['status_detail'] = detail
+                        entry['impostor_rest_id'] = str(rest_id)
+                        entry['status_at'] = time.strftime('%Y-%m-%d %H:%M:%S')
+                        save_state(state)
+                        print(f'{u}: 同名账号防冒认拦截 —— {detail}。维持 {was} 状态,不拉取他人内容')
+                        continue
+                    if verdict == 'defer_protected':
+                        status = 'protected'
+                    elif verdict != 'ok':
+                        status = verdict
+                    elif status == 'protected':
+                        if v_profile is not None:
+                            status, profile = 'ok', v_profile
+                        else:
+                            # 私密账号:登录的账号关注了它(并已通过)时间线才看得到,看得到才算恢复
+                            s2, _latest, profile = fetch_latest_media_id(api, rest_id)
+                            if s2 == 'ok' or s2 in GLOBAL_FAILURES:
+                                status = s2
+                            _absorb_profile(state, u, rest_id, name, counts, None)     # 数字 ID 记下来,下次按 ID 查
+                    elif v_profile is not None:
+                        profile = v_profile
             if status == 'ok':
                 tw_state.clear_status(config.save_path, state, u)
                 _absorb_profile(state, u, rest_id, name, counts, profile)   # rest_id/昵称/推数/简介一并更新
                 save_state(state)
-                print(f'{u}: 已复活!状态已恢复(保留 latest_media_id={(state.get(u) or {}).get("latest_media_id")}),'
-                      '下次 sync 将增量补拉封号期间的内容')
+                print(f'{u}: 已复活!状态已恢复(保留 latest_media_id={(state.get(u) or {}).get("latest_media_id")})')
+                target = u
                 current = (profile or {}).get('screen_name')
                 if current and current.lower() != u.lower():
-                    _on_handle_changed(state, u, current)       # 换了用户名复活:本地跟着改名
+                    target = _on_handle_changed(state, u, current)          # 换了用户名复活:本地跟着改名
+                if target not in revived:
+                    revived.append(target)
             elif status in tw_state.INACTIVE_STATUSES:
                 if status != was and tw_state.STATUS_PROTECTED in (status, was):
                     # 登记要改(多半是以前把「转成私密」记成了「封号」):标记文件和事件日志一并更新
@@ -2001,6 +2154,7 @@ def _cmd_recheck(users=None):
                 print(f'{u}: 仍处于 {status} 状态'
                       + ('(私密账号:用你的 X 账号关注它并通过后才看得到)' if status == tw_state.STATUS_PROTECTED else ''))
             elif status in GLOBAL_FAILURES:
+                aborted_global = status
                 print(f'{u}: {"API 配额耗尽" if status == "rate_limit" else "认证失败"},提前结束复查(其余账号下次再查)')
                 break
             else:
@@ -2008,6 +2162,14 @@ def _cmd_recheck(users=None):
     finally:
         api.close()
     print('==== 复活检测结束 ====')
+    if revived and aborted_global:
+        print(f'已恢复 {revived} 的追踪状态;因{"配额耗尽" if aborted_global == "rate_limit" else "认证失败"}'
+              '暂不立即拉取,恢复后运行 sync 将自动增量补拉')
+        return None
+    if pull and revived:
+        print(f'--- 立即增量拉取已确认复活的 {len(revived)} 个账号: {revived} ---')
+        return sync(users=revived)
+    return None
 
 
 def _cmd_migrate_archive():
@@ -2186,7 +2348,7 @@ def _cmd_menu():
 3) 移除用户
 4) 查看名单/别名组/状态
 5) 内容去重报告
-6) 复活检测(复查封号/注销账号)
+6) 复活检测(复查封号/注销账号,确认复活后立即增量拉取)
 7) 旧版归档迁移(【已封号】前缀目录 → 状态注册表)
 8) 重载配置(重新读取 settings.json / users.json)
 9) 校验历史完整性(找出上次拉取被中断的用户)
@@ -2258,8 +2420,9 @@ def _main_cli():
     p_dedup.add_argument('users', nargs='*', help='只处理这些账号(连同所在别名组的其他成员);默认全库')
     p_dedup.add_argument('--groups', action='store_true', help='只处理归了别名组的账号(同一个人的几个号当成整体去重)')
     p_dedup.add_argument('--apply', action='store_true', help='执行删除(默认仅打印计划)')
-    p_recheck = sub.add_parser('recheck', help='复查封号/注销账号是否复活(复活后自动恢复增量追踪)')
+    p_recheck = sub.add_parser('recheck', help='复查封号/注销账号是否复活(复查完默认立即增量拉取已确认复活的账号)')
     p_recheck.add_argument('users', nargs='*', help='仅复查指定用户(默认复查全部登记账号)')
+    p_recheck.add_argument('--no-sync', action='store_true', dest='no_sync', help='仅复查并恢复追踪状态,不立即执行增量拉取')
     p_bf = sub.add_parser('backfill-counts',
                           help='回填「总推数/含媒体推数」(每人 1 次查询;常态同步已顺带更新,只有没有媒体推文的账号才需要)')
     p_bf.add_argument('users', nargs='*', help='仅回填指定用户')
@@ -2342,7 +2505,7 @@ def _main_cli():
     elif args.cmd == 'dedup':
         _cmd_dedup(args.apply, args.users, args.groups)
     elif args.cmd == 'recheck':
-        _cmd_recheck(args.users)
+        _cmd_recheck(args.users, pull=not args.no_sync)
     elif args.cmd == 'backfill-counts':
         _cmd_backfill_counts(args.users, args.all)
     elif args.cmd == 'verify':

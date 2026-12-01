@@ -151,7 +151,7 @@ def clear_status(save_path, state, user):
     entry = state.get(user)
     if not entry:
         return
-    for k in ('status', 'status_detail', 'status_at'):
+    for k in ('status', 'status_detail', 'status_at', 'impostor_rest_id'):
         entry.pop(k, None)
     _append_event(save_path, user, 'restored', None)
     try:

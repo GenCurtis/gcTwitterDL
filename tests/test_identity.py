@@ -375,19 +375,32 @@ def test_archived_name_is_skipped_without_api(env, monkeypatch):
 
 
 def test_recheck_finds_account_revived_under_a_new_handle(env, monkeypatch, capsys):
-    # 封号账号换了用户名复活:按旧用户名查只会得到「不存在」,按数字 ID 才认得出来,并跟着改名
+    # 封号账号换了用户名复活:按旧用户名查只会得到「不存在」,按数字 ID 才认得出来,跟着改名并立即增量拉取
     _state(env, {'u1': {'rest_id': '123', 'latest_media_id': 500, 'status': 'suspended',
                         'status_at': '2026-08-01 00:00:00'}})
     (env / 'u1').mkdir()
     (env / 'u1' / '_suspended.txt').write_text('状态: suspended', encoding='utf-8')
-    SeqAPI.script = [_media_raw(900, screen_name='Reborn', name='新昵称')]
+    SeqAPI.script = [
+        _media_raw(900, screen_name='Reborn', name='新昵称'),
+        _media_raw(900, screen_name='Reborn', name='新昵称'),
+    ]
+    pulled = []
+
+    def fake_main(ui):
+        assert _read_state(env)['Reborn']['latest_media_id'] == 500
+        pulled.append(ui.screen_name)
+        ui.complete = True
+        return True
+
+    monkeypatch.setattr(sync_down, 'main', fake_main)
     sync_down._cmd_recheck()
     st = _read_state(env)
+    assert pulled == ['Reborn']
     assert 'u1' not in st and 'status' not in st['Reborn']
-    assert st['Reborn']['latest_media_id'] == 500 and st['Reborn']['name'] == '新昵称'
+    assert st['Reborn']['latest_media_id'] == 900 and st['Reborn']['name'] == '新昵称'
     assert (env / 'Reborn').is_dir() and not (env / 'Reborn' / '_suspended.txt').exists()
     assert _read_users(env)['user_lst'] == ['Reborn']
-    assert SeqAPI.calls == ['UserMedia']
+    assert SeqAPI.calls == ['UserMedia', 'UserMedia']
     assert '已复活' in capsys.readouterr().out
 
 

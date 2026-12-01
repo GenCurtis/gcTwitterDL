@@ -15,6 +15,10 @@ BEARER = 'Bearer AAAAAAAAAAAAAAAAAAAAANRILgAAAAAAnNwIzUejRCOuH5E6I8xnZz4puTs%3D1
 SUSPENDED_TYPES = ('UserUnavailable', 'UserTombstone', 'UserUnavailableTombstone')
 KNOWN_OK_TYPES = ('User',)
 
+# Twitter 雪花 ID 纪元(2010-11-04 01:42:54.657 UTC);小于 2.5e14 的早期顺序整数 ID 不是雪花格式
+SNOWFLAKE_EPOCH_MS = 1288834974657
+_MIN_SNOWFLAKE_ID = 250_000_000_000_000
+
 
 def quote_url(url):
     # httpx 拒绝 URL 中的裸花括号,统一转义
@@ -67,6 +71,32 @@ def extract_user_names(user_res):
                    if core.get('screen_name') is not None
                    else legacy.get('screen_name'))
     return name, screen_name
+
+
+def snowflake_msecs(id_val):
+    """从 Twitter 64 位雪花 ID 反推生成时间戳(毫秒 UTC);非雪花小整数 ID 或非法输入返回 None。"""
+    try:
+        val = int(str(id_val).strip())
+    except (TypeError, ValueError):
+        return None
+    if val < _MIN_SNOWFLAKE_ID:
+        return None
+    return (val >> 22) + SNOWFLAKE_EPOCH_MS
+
+
+def extract_user_created_msecs(user_res):
+    """提取账号建号时间(毫秒 UTC):优先 core.created_at / legacy.created_at,缺失时回退雪花 rest_id。"""
+    if not isinstance(user_res, dict):
+        return None
+    core = user_res.get('core') or {}
+    legacy = user_res.get('legacy') or {}
+    raw = core.get('created_at') if core.get('created_at') is not None else legacy.get('created_at')
+    if isinstance(raw, str) and raw:
+        try:
+            return int(datetime.strptime(raw, '%a %b %d %H:%M:%S %z %Y').timestamp() * 1000)
+        except ValueError:
+            pass
+    return snowflake_msecs(user_res.get('rest_id'))
 
 
 def extract_full_text(tweet_obj, strip_trailing_tco=False):
@@ -273,6 +303,25 @@ def extract_profile(raw_data, rest_id=None):
                 'location': location or '', 'statuses_count': legacy.get('statuses_count'),
                 'media_count': legacy.get('media_count')}
     return None
+
+
+def extract_first_page_media_urls(raw_data):
+    """提取 UserMedia 第一页推文中的所有媒体原始 URL(已剥离查询参数),供无推文 ID 存量目录核验号主身份。"""
+    urls = set()
+    for result in _first_page_tweets(raw_data):
+        legacy = result.get('legacy') or {}
+        holder = legacy.get('extended_entities') or legacy.get('entities') or {}
+        for media in holder.get('media') or []:
+            if not isinstance(media, dict):
+                continue
+            u = media.get('media_url_https') or media.get('media_url')
+            if isinstance(u, str) and u:
+                urls.add(u.split('?')[0])
+            for var in ((media.get('video_info') or {}).get('variants') or []):
+                vu = (var or {}).get('url')
+                if isinstance(vu, str) and vu:
+                    urls.add(vu.split('?')[0])
+    return urls
 
 
 def get_highest_video_quality(variants):

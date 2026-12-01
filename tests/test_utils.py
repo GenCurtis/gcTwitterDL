@@ -291,3 +291,41 @@ def test_extract_full_text_prefers_note_tweet_and_keeps_inline_links():
     assert extract_full_text(wrapped_note, strip_trailing_tco=True) == '参考链接 https://t.co/inline123 后面的长文内容'
     assert extract_full_text({'legacy': {'full_text': '普通推文 https://t.co/end1'}}, strip_trailing_tco=True) == '普通推文'
     assert extract_full_text({}) == ''
+
+
+def test_snowflake_msecs_and_extract_user_created_msecs():
+    from tw_dl.utils import SNOWFLAKE_EPOCH_MS, extract_first_page_media_urls, extract_user_created_msecs, snowflake_msecs
+    # 早期顺序小整数 ID 不应误判为雪花时间戳
+    assert snowflake_msecs('12345') is None
+    assert snowflake_msecs('2999999999') is None
+    assert snowflake_msecs(None) is None
+    assert snowflake_msecs('not-an-id') is None
+
+    # 标准 64 位雪花 ID 反推毫秒时间戳
+    sample_ms = 1710000000000
+    sf_id = (sample_ms - SNOWFLAKE_EPOCH_MS) << 22
+    assert snowflake_msecs(str(sf_id)) == sample_ms
+
+    # core.created_at / legacy.created_at 优先,缺失时回退雪花 rest_id
+    assert extract_user_created_msecs({'core': {'created_at': 'Tue Apr 21 07:30:00 +0000 2024'}}) == 1713684600000
+    assert extract_user_created_msecs({'legacy': {'created_at': 'Tue Apr 21 07:30:00 +0000 2024'}}) == 1713684600000
+    assert extract_user_created_msecs({'rest_id': str(sf_id)}) == sample_ms
+    assert extract_user_created_msecs({'rest_id': '999'}) is None
+
+    # 第一页媒体 URL 抽取(剥离参数,兼容图片与视频变体)
+    raw = _media_raw([{
+        'entryId': 'profile-grid-0',
+        'content': {'items': [{'item': {'itemContent': {'tweet_results': {'result': {
+            'rest_id': '1',
+            'legacy': {'extended_entities': {'media': [
+                {'media_url_https': 'https://pbs.twimg.com/media/abc.jpg?name=small'},
+                {'media_url_https': 'https://pbs.twimg.com/ext_tw_video_thumb/1/img/t.jpg',
+                 'video_info': {'variants': [{'bitrate': 2000, 'url': 'https://video.twimg.com/v/clip.mp4?tag=12'}]}},
+            ]}},
+        }}}}}]},
+    }])
+    assert extract_first_page_media_urls(raw) == {
+        'https://pbs.twimg.com/media/abc.jpg',
+        'https://pbs.twimg.com/ext_tw_video_thumb/1/img/t.jpg',
+        'https://video.twimg.com/v/clip.mp4',
+    }
