@@ -506,3 +506,12 @@ def test_refresh_does_nothing_right_after_the_path_was_switched(tmp_path):
     other.write_text(json.dumps({'user_lst': ['zzz']}), encoding='utf-8')
     cfg.users_path = str(other)
     assert cfg.refresh_users_if_changed() is False and cfg.user_list == ['a']
+
+
+def test_defaults_match_template_and_end_date_is_inclusive(tmp_path):
+    from tw_dl.utils import time2stamp
+    cfg = _cfg(tmp_path, _write_settings(tmp_path, {'time_range': '2024-05-01:2024-05-01'}))
+    assert cfg.has_video is True and cfg.md_output is False and cfg.media_count_limit == 350
+    # 同一天起止:右边界包含当天 23:59:59.999,当天下午发布的推文不会被漏掉
+    noon_ms = time2stamp('2024-05-01') + 12 * 3600 * 1000
+    assert cfg.start_stamp <= noon_ms <= cfg.end_stamp

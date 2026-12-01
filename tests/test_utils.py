@@ -258,3 +258,36 @@ def test_is_protected_and_is_following():
     assert is_following({'legacy': {'following': False}}) is False
     assert is_following({'relationship_perspectives': {'following': True}}) is True
     assert is_following({'legacy': {}}) is None and is_following(None) is None   # 响应里没有这个信息
+
+
+def test_unwrap_tweet_and_extract_user_names():
+    from tw_dl.utils import extract_user_names, unwrap_tweet
+    inner = {'rest_id': '1', 'legacy': {'full_text': 'hi'}}
+    assert unwrap_tweet({'__typename': 'TweetWithVisibilityResults', 'tweet': inner}) == inner
+    assert unwrap_tweet(inner) == inner
+    assert unwrap_tweet(None) is None
+
+    # 旧版字段在 legacy,新版迁入 core:两处都认,且允许合法空字符串昵称
+    assert extract_user_names({'legacy': {'name': 'Old', 'screen_name': 'old_sn'}}) == ('Old', 'old_sn')
+    assert extract_user_names({'core': {'name': 'New', 'screen_name': 'new_sn'}}) == ('New', 'new_sn')
+    assert extract_user_names({'core': {'name': '', 'screen_name': 'sn'}, 'legacy': {'name': 'Old'}}) == ('', 'sn')
+    assert extract_user_names({}) == (None, None)
+    assert extract_user_names(None) == (None, None)
+
+
+def test_extract_full_text_prefers_note_tweet_and_keeps_inline_links():
+    # 长推文(>280 字)优先取 note_tweet;strip_trailing_tco 只剥末尾媒体短链,不截断正文中间的链接(Issue #141)
+    from tw_dl.utils import extract_full_text
+    wrapped_note = {
+        '__typename': 'TweetWithVisibilityResults',
+        'tweet': {
+            'note_tweet': {'note_tweet_results': {'result': {
+                'text': '参考链接 https://t.co/inline123 后面的长文内容 https://t.co/media999'
+            }}},
+            'legacy': {'full_text': '截断的短文...'},
+        },
+    }
+    assert extract_full_text(wrapped_note) == '参考链接 https://t.co/inline123 后面的长文内容 https://t.co/media999'
+    assert extract_full_text(wrapped_note, strip_trailing_tco=True) == '参考链接 https://t.co/inline123 后面的长文内容'
+    assert extract_full_text({'legacy': {'full_text': '普通推文 https://t.co/end1'}}, strip_trailing_tco=True) == '普通推文'
+    assert extract_full_text({}) == ''

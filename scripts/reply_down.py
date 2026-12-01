@@ -8,12 +8,13 @@ from urllib.parse import quote
 
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))  # 根目录,以导入 tw_dl/
 
-from tw_dl.utils import del_special_char, stamp2time, get_highest_video_quality, hash_save_token, get_tweet_msecs
+from tw_dl.utils import (del_special_char, stamp2time, get_highest_video_quality, hash_save_token,
+                         get_tweet_msecs, unwrap_tweet, extract_user_names, extract_full_text)
 from tw_dl.api import TwitterAPI, RateLimitError, AuthError, TwitterAPIError
+from tw_dl.config import config
 from tw_dl.csv_writer import CsvWriter
 from tw_dl.downloader import download_many
-from transaction_generate import get_transaction_id
-from transaction_generate import get_url_path
+from tw_dl.transaction import TransactionProvider, resolve_script_cookie
 
 ##########配置区域##########
 
@@ -75,11 +76,12 @@ class Reply_down():
         self.csv = None
 
         try:
-            self.api = TwitterAPI(cookie)
+            use_cookie = resolve_script_cookie(cookie)
+            self.api = TwitterAPI(use_cookie, config.proxies)
 
             self.cursor = ''
 
-            self.ct = get_transaction_id()
+            self.tx = TransactionProvider(cookie=use_cookie, proxy=config.proxies)
 
             if self.get_querystring():  #指定用户
                 self.folder_path = os.getcwd() + os.sep + del_special_char(self.user_name) + os.sep
@@ -120,11 +122,8 @@ class Reply_down():
         while not is_completed:
             media_lst = []  # 每页收集一次媒体,整页统一下载(原实现不重置导致重复下载)
             url = 'https://x.com/i/api/graphql/_8aYOgEDz35BrBcBal1-_w/TweetDetail?variables={"focalTweetId":"' + tweet_id + '","cursor":"' + _cursor + '","referrer":"tweet","with_rux_injections":false,"rankingMode":"Relevance","includePromotedContent":false,"withCommunity":true,"withQuickPromoteEligibilityTweetFields":true,"withBirdwatchNotes":true,"withVoice":true}&features={"rweb_video_screen_enabled":false,"profile_label_improvements_pcf_label_in_post_enabled":true,"rweb_tipjar_consumption_enabled":true,"verified_phone_label_enabled":false,"creator_subscriptions_tweet_preview_api_enabled":true,"responsive_web_graphql_timeline_navigation_enabled":true,"responsive_web_graphql_skip_user_profile_image_extensions_enabled":false,"premium_content_api_read_enabled":false,"communities_web_enable_tweet_community_results_fetch":true,"c9s_tweet_anatomy_moderator_badge_enabled":true,"responsive_web_grok_analyze_button_fetch_trends_enabled":false,"responsive_web_grok_analyze_post_followups_enabled":true,"responsive_web_jetfuel_frame":false,"responsive_web_grok_share_attachment_enabled":true,"articles_preview_enabled":true,"responsive_web_edit_tweet_api_enabled":true,"graphql_is_translatable_rweb_tweet_is_translatable_enabled":true,"view_counts_everywhere_api_enabled":true,"longform_notetweets_consumption_enabled":true,"responsive_web_twitter_article_tweet_consumption_enabled":true,"tweet_awards_web_tipping_enabled":false,"responsive_web_grok_show_grok_translated_post":false,"responsive_web_grok_analysis_button_from_backend":false,"creator_subscriptions_quote_tweet_preview_enabled":false,"freedom_of_speech_not_reach_fetch_enabled":true,"standardized_nudges_misinfo":true,"tweet_with_visibility_results_prefer_gql_limited_actions_policy_enabled":true,"longform_notetweets_rich_text_read_enabled":true,"longform_notetweets_inline_media_enabled":true,"responsive_web_grok_image_annotation_enabled":true,"responsive_web_enhance_cards_enabled":false}&fieldToggles={"withArticleRichContentState":true,"withArticlePlainText":false,"withGrokAnalyze":false,"withDisallowedReplyControls":false}'
-            _path = get_url_path(url)
-            url = url.replace('{', '%7B').replace('}', '%7D')
-            self.api.headers['x-client-transaction-id'] = self.ct.generate_transaction_id(method='GET', path=_path)
             try:
-                raw_data = self.api.get_json(url)
+                raw_data = self.tx.get_json(self.api, url)
             except RateLimitError:
                 print('API次数已超限')
                 return
@@ -155,20 +154,21 @@ class Reply_down():
                         _reply = _reply['content']['items'][0]
                         if 'conversationthread' not in _reply['entryId']:
                             continue
-                        _reply = _reply['item']['itemContent']['tweet_results']['result']
-                        if 'tweet' in _reply and 'edit_control' not in _reply:
-                            _reply = _reply['tweet']
+                        _reply = unwrap_tweet(_reply['item']['itemContent']['tweet_results']['result'])
 
                         time_stamp = get_tweet_msecs(_reply)
                         if time_stamp is None:
                             continue
 
                         parent_tweet_url = f'https://x.com/{parent_user}/status/{tweet_id}'
-                        replier_display_name = _reply['core']['user_results']['result']['legacy']['name']
-                        replier_user_name = '@' + _reply['core']['user_results']['result']['legacy']['screen_name']
+                        replier_display_name, replier_sn = extract_user_names(_reply['core']['user_results']['result'])
+                        if not replier_sn:
+                            continue
+                        replier_user_name = '@' + replier_sn
                         reply_date = time_stamp
-                        reply_content = _reply['legacy']['full_text']
-                        reply_url = f'https://x.com/{replier_user_name}/status/{_reply["legacy"]["id_str"]}'
+                        reply_content = extract_full_text(_reply)
+                        reply_id = _reply.get('rest_id') or _reply['legacy']['id_str']
+                        reply_url = f'https://x.com/{replier_sn}/status/{reply_id}'
                         reply_favorite_count = _reply['legacy']['favorite_count']
                         reply_retweet_count = _reply['legacy']['retweet_count']
                         reply_reply_count = _reply['legacy']['reply_count']
@@ -230,11 +230,8 @@ class Reply_down():
             #返回 [(tweet_id, 作者screen_name)] 列表,便于构造正确的父推文 URL
             tweet_lst = []
 
-            _path = get_url_path(url)
-            url = url.replace('{', '%7B').replace('}', '%7D')
-            self.api.headers['x-client-transaction-id'] = self.ct.generate_transaction_id(method='GET', path=_path)
             try:
-                raw_data = self.api.get_json(url)
+                raw_data = self.tx.get_json(self.api, url)
             except RateLimitError:
                 print('API次数已超限')
                 return None
@@ -261,8 +258,10 @@ class Reply_down():
                 try:
                     if 'tweet-' in tweet['entryId']:
                         tweet_id = tweet['entryId'].split('tweet-')[-1]
-                        screen_name = tweet['content']['itemContent']['tweet_results']['result']['core']['user_results']['result']['legacy']['screen_name']
-                        tweet_lst.append((tweet_id, screen_name))
+                        res = unwrap_tweet(tweet['content']['itemContent']['tweet_results']['result'])
+                        _, screen_name = extract_user_names(res['core']['user_results']['result'])
+                        if screen_name:
+                            tweet_lst.append((tweet_id, screen_name))
                 except Exception:
                     continue
             return tweet_lst

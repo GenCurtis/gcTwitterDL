@@ -7,9 +7,12 @@ from datetime import datetime
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))  # 根目录,以导入 tw_dl/
 
 from tw_dl.user_info import User_info
-from tw_dl.utils import time2stamp, time_comparison, get_tweet_msecs
+from tw_dl.utils import (time2stamp, time_comparison, get_tweet_msecs,
+                         unwrap_tweet, extract_user_names, extract_full_text)
 from tw_dl.api import TwitterAPI, RateLimitError, AuthError, TwitterAPIError
+from tw_dl.config import config
 from tw_dl.csv_writer import CsvWriter
+from tw_dl.transaction import resolve_script_cookie
 
 
 ##########配置区域##########
@@ -29,14 +32,14 @@ has_retweet = False
 
 
 start_time, end_time = time_range.split(':')
-start_time_stamp, end_time_stamp = time2stamp(start_time), time2stamp(end_time)
+start_time_stamp, end_time_stamp = time2stamp(start_time), time2stamp(end_time) + 86399999
 
 
 class text_down():
     def __init__(self, screen_name):
         self._user_info = User_info(screen_name)
 
-        self.api = TwitterAPI(cookie)
+        self.api = TwitterAPI(resolve_script_cookie(cookie), config.proxies)
 
         try:
             if not self.get_other_info():
@@ -73,10 +76,16 @@ class text_down():
         url = 'https://twitter.com/i/api/graphql/xc8f1g7BYqr6VTzTbvNlGw/UserByScreenName?variables={"screen_name":"' + self._user_info.screen_name + '","withSafetyModeUserFields":false}&features={"hidden_profile_likes_enabled":false,"hidden_profile_subscriptions_enabled":false,"responsive_web_graphql_exclude_directive_enabled":true,"verified_phone_label_enabled":false,"subscriptions_verification_info_verified_since_enabled":true,"highlights_tweets_tab_ui_enabled":true,"creator_subscriptions_tweet_preview_api_enabled":true,"responsive_web_graphql_skip_user_profile_image_extensions_enabled":false,"responsive_web_graphql_timeline_navigation_enabled":true}&fieldToggles={"withAuxiliaryUserLabels":false}'
         try:
             raw_data = self.api.get_json(url)
-            self._user_info.rest_id = raw_data['data']['user']['result']['rest_id']
-            self._user_info.name = raw_data['data']['user']['result']['legacy']['name']
-            self._user_info.statuses_count = raw_data['data']['user']['result']['legacy']['statuses_count']
-            self._user_info.media_count = raw_data['data']['user']['result']['legacy']['media_count']
+            res = raw_data['data']['user']['result']
+            name, _ = extract_user_names(res)
+            if name is None:
+                raise KeyError('name')
+            legacy = res.get('legacy') or {}
+            counts = res.get('tweet_counts') or {}
+            self._user_info.rest_id = res['rest_id']
+            self._user_info.name = name
+            self._user_info.statuses_count = legacy['statuses_count'] if 'statuses_count' in legacy else counts['statuses_count']
+            self._user_info.media_count = legacy['media_count'] if 'media_count' in legacy else counts['media_count']
         except (RateLimitError, AuthError, TwitterAPIError) as e:
             print('获取信息失败')
             print(e)
@@ -126,19 +135,17 @@ class text_down():
                 if 'promoted-tweet' in tweet['entryId']:        #排除广告
                         continue
                 if 'tweet' in tweet['entryId']:
-                    raw_text = tweet['content']['itemContent']['tweet_results']['result']
-                    if 'tweet' in raw_text:
-                        raw_text = raw_text['tweet']
+                    raw_text = unwrap_tweet(tweet['content']['itemContent']['tweet_results']['result'])
                     _time_stamp = get_tweet_msecs(raw_text)
                     if _time_stamp is None:
                         continue
                     if 'retweeted_status_result' in raw_text['legacy']:       #转推判断
                         if has_retweet:
-                            raw_text = raw_text['legacy']['retweeted_status_result']['result']
-                            if 'tweet' in raw_text:
-                                raw_text = raw_text['tweet']
-                            _display_name = raw_text['core']['user_results']['result']['legacy']['name']
-                            _screen_name = '@' + raw_text['core']['user_results']['result']['legacy']['screen_name']
+                            raw_text = unwrap_tweet(raw_text['legacy']['retweeted_status_result']['result'])
+                            _display_name, sn = extract_user_names(raw_text['core']['user_results']['result'])
+                            if not sn:
+                                continue
+                            _screen_name = '@' + sn
                         else:
                             continue
                     else:
@@ -154,13 +161,12 @@ class text_down():
                     _Favorite_Count = raw_text['legacy']['favorite_count']
                     _Retweet_Count = raw_text['legacy']['retweet_count']
                     _Reply_Count = raw_text['legacy']['reply_count']
-                    _status_id = raw_text['legacy']['id_str']
-                    screen_name = raw_text['core']['user_results']['result']['legacy']['screen_name']
+                    _status_id = raw_text.get('rest_id') or raw_text['legacy']['id_str']
+                    _, screen_name = extract_user_names(raw_text['core']['user_results']['result'])
+                    if not screen_name:
+                        continue
                     _tweet_url = f'https://twitter.com/{screen_name}/status/{_status_id}'
-                    if 'note_tweet' in raw_text:
-                        _tweet_content = raw_text['note_tweet']['note_tweet_results']['result']['text'].split('https://t.co/')[0]
-                    else:
-                        _tweet_content = raw_text['legacy']['full_text'].split('https://t.co/')[0]
+                    _tweet_content = extract_full_text(raw_text, strip_trailing_tco=True)
 
                     self.csv_file.write([_display_name, _screen_name, _time_stamp, _tweet_url, _tweet_content, _Favorite_Count, _Retweet_Count, _Reply_Count])
 

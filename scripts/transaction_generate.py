@@ -1,22 +1,19 @@
-import requests
-from x_client_transaction.utils import handle_x_migration, get_ondemand_file_url, generate_headers
-from x_client_transaction import ClientTransaction
-import bs4
-import re
+# -*- coding: utf-8 -*-
+# 兼容入口:实际实现已迁入 tw_dl.transaction(支持代理、登录态提取 ondemand.s 与 404 自动刷新)
+import os
+import sys
 
-def get_url_path(url):
-    path = re.findall(r'https?://x\.com(.*?)\?', url)[0]
-    return path
+sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 
-def get_transaction_id():
-    # https://github.com/iSarabjitDhiman/XClientTransaction
-    
-    session = requests.Session()
-    session.headers = generate_headers()
-    home_page_response = handle_x_migration(session=session)
-    home_page = session.get(url="https://x.com")
-    home_page_response = bs4.BeautifulSoup(home_page.content, 'html.parser')
-    ondemand_file_url = get_ondemand_file_url(response=home_page_response)
-    ondemand_file = session.get(url=ondemand_file_url)
-    ct = ClientTransaction(home_page_response, ondemand_file)
-    return ct
+from tw_dl.config import config  # noqa: E402
+from tw_dl.transaction import TransactionProvider, create_client_transaction, get_url_path  # noqa: E402
+
+
+def get_transaction_id(cookie=None, proxy=None):
+    return create_client_transaction(
+        cookie=cookie or config.cookie,
+        proxy=proxy if proxy is not None else config.proxies,
+    )
+
+
+__all__ = ['TransactionProvider', 'create_client_transaction', 'get_transaction_id', 'get_url_path']

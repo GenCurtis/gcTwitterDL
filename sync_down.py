@@ -47,7 +47,8 @@ from tw_dl.filters import FilterRules, FILTERED_DIRNAME, REPLY_MODES, reason_lab
 from tw_dl import library
 from tw_dl.downloader import download_many
 from tw_dl.logger import logger
-from tw_dl.utils import extract_latest_media_id, extract_profile, check_user_status, user_result, is_protected
+from tw_dl.utils import (extract_latest_media_id, extract_profile, check_user_status, user_result, is_protected,
+                         unwrap_tweet, extract_user_names, extract_full_text)
 from tw_dl.rename import migrate_handle
 from tw_dl.alts import find_alt_candidates, overlap_clusters, overlap_pairs
 from tw_dl.user_info import User_info
@@ -192,11 +193,16 @@ def check_by_screen_name(api, user):
     if status != 'ok':
         return status, None, None, None
     try:
-        legacy = result['legacy']
+        name, _ = extract_user_names(result)
+        if name is None:
+            raise KeyError('name')
+        legacy = result.get('legacy') or {}
+        counts = result.get('tweet_counts') or {}
         # name 与两个推数顺带缓存:main.py 读此文件即可省掉自己的 UserByScreenName 调用,
         # 且界面能显示真实的「总推数/含媒体推数」而不是「未知(缓存)」
-        return ('protected' if is_protected(result) else 'ok'), result['rest_id'], legacy['name'], (
-            legacy.get('statuses_count'), legacy.get('media_count'))
+        return ('protected' if is_protected(result) else 'ok'), result['rest_id'], name, (
+            legacy.get('statuses_count', counts.get('statuses_count')),
+            legacy.get('media_count', counts.get('media_count')))
     except (KeyError, TypeError):
         return 'error', None, None, None
 
@@ -1499,16 +1505,15 @@ def tweet_owner(api, tweet_id):
             if result.get('__typename') == 'TweetTombstone':
                 text = ((result.get('tombstone') or {}).get('text') or {}).get('text', '')
                 return ('suspended' if 'suspended' in text.lower() else 'gone'), text
-            result = result.get('tweet') or result
+            result = unwrap_tweet(result)
             user = ((result.get('core') or {}).get('user_results') or {}).get('result') or {}
-            legacy, core = user.get('legacy') or {}, user.get('core') or {}
-            screen_name = legacy.get('screen_name') or core.get('screen_name')
+            name, screen_name = extract_user_names(user)
             if not user.get('rest_id') or not screen_name:
                 return 'error', None
             return 'found', {'rest_id': str(user['rest_id']), 'screen_name': screen_name,
-                             'name': legacy.get('name') or core.get('name'),
-                             # 推文正文:存量清理按视频规则判定没有 CSV 记录的文件时要用(memes --lookup)
-                             'text': (result.get('legacy') or {}).get('full_text') or ''}
+                             'name': name,
+                             # 推文正文:存量清理按视频规则判定没有 CSV 记录的文件时要用(memes --lookup;含长推文 note_tweet)
+                             'text': extract_full_text(result)}
     return 'gone', None
 
 

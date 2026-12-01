@@ -1306,3 +1306,98 @@ def test_private_account_we_follow_downloads_normally(env):
     PAGE_Q.extend(pages)
     assert M.main(User_info('u1')) is True
     assert len(_media_files(str(env / 'u1'))) == 2
+
+
+def test_retweet_unwraps_visibility_tweet_and_core_user_fields(env, monkeypatch):
+    # 回归(上游 Issue #145 + 新版 user.core 迁移):
+    # 被转推原推包在 result['tweet'] 下,且原作者 name/screen_name 只在 core 不在 legacy 时必须照常下载
+    monkeypatch.setattr(M.config, 'has_retweet', True)
+    info = {'data': {'user': {'result': {
+        '__typename': 'User', 'rest_id': '123',
+        'core': {'name': 'Owner', 'screen_name': 'u1'},
+        'tweet_counts': {'statuses_count': 10, 'media_count': 5},
+    }}}}
+    rt_entry = {
+        'entryId': 'tweet-900',
+        'content': {'itemContent': {'tweet_results': {'result': {
+            'rest_id': '900',
+            'edit_control': {'editable_until_msecs': str(TS + 3600000)},
+            'legacy': {
+                'favorite_count': 1, 'retweet_count': 2, 'reply_count': 3,
+                'full_text': 'RT @author: short...',
+                'retweeted_status_result': {'result': {
+                    '__typename': 'TweetWithVisibilityResults',
+                    'tweet': {
+                        'rest_id': '777',
+                        'core': {'user_results': {'result': {'core': {'name': 'Author', 'screen_name': 'author'}}}},
+                        'note_tweet': {'note_tweet_results': {'result': {'text': '完整长文转推正文'}}},
+                        'legacy': {
+                            'id_str': '777', 'full_text': 'short...',
+                            'extended_entities': {'media': [{
+                                'media_url_https': 'https://pbs.twimg.com/media/rt777.jpg',
+                                'expanded_url': 'https://x.com/author/status/777',
+                            }]},
+                        },
+                    },
+                }},
+            },
+        }}}},
+    }
+    page_rt = {'data': {'user': {'result': {'timeline_v2': {'timeline': {'instructions': [
+        {'type': 'TimelineAddEntries', 'entries': [
+            rt_entry,
+            {'entryId': 'cursor-bottom-1', 'content': {'value': 'c1'}},
+        ]},
+    ]}}}}}}
+    end_rt = {'data': {'user': {'result': {'timeline_v2': {'timeline': {'instructions': [
+        {'type': 'TimelineAddEntries', 'entries': [{'entryId': 'cursor-top-1', 'content': {'value': 't'}}]},
+    ]}}}}}}
+    PAGE_Q.extend([info, page_rt, end_rt])
+
+    ui = User_info('u1')
+    assert M.main(ui) is True
+    files = _media_files(str(env / 'u1'))
+    assert len(files) == 1 and '777-img0-retweet.jpg' in files[0]
+    csv_text = (env / 'u1' / 'u1.csv').read_text(encoding='utf-8-sig')
+    assert '完整长文转推正文' in csv_text and '@author' in csv_text
+
+
+def test_video_rule_matches_keyword_inside_note_tweet(env, monkeypatch):
+    # 长推文(>280 字)的视频关键词若出现在后半段(仅在 note_tweet,legacy.full_text 已截断),下载前仍须准确过滤
+    monkeypatch.setattr(M.config, 'has_video', True)
+    monkeypatch.setattr(M.config, 'skip_video_rules', [
+        {'keywords': ['实况录屏'], 'min_minutes': 10, 'orientation': 'landscape', 'note': '长录屏'},
+    ])
+    vid_entry = {
+        'entryId': 'tweet-555',
+        'item': {'itemContent': {'tweet_results': {'result': {
+            'rest_id': '555',
+            'edit_control': {'editable_until_msecs': str(TS + 3600000)},
+            'note_tweet': {'note_tweet_results': {'result': {'text': '前 280 字闲聊...' + 'x' * 300 + ' 今天发一段实况录屏'}}},
+            'legacy': {
+                'favorite_count': 1, 'retweet_count': 2, 'reply_count': 3,
+                'full_text': '前 280 字闲聊...',
+                'extended_entities': {'media': [{
+                    'type': 'video',
+                    'expanded_url': 'https://x.com/u1/status/555',
+                    'original_info': {'width': 1920, 'height': 1080},
+                    'video_info': {
+                        'duration_millis': 15 * 60 * 1000,
+                        'variants': [{'bitrate': 2000000, 'url': 'https://video.twimg.com/555.mp4'}],
+                    },
+                }]},
+            },
+        }}}},
+    }
+    page1 = {'data': {'user': {'result': {'timeline_v2': {'timeline': {'instructions': [
+        {'type': 'TimelineAddEntries', 'entries': [
+            {'entryId': 'timeline-module-1', 'content': {'items': [vid_entry]}},
+            {'entryId': 'cursor-bottom-1', 'content': {'value': 'c1'}},
+        ]},
+    ]}}}}}}
+    PAGE_Q.extend([_info(), page1, _page_end()])
+
+    ui = User_info('u1')
+    assert M.main(ui) is True
+    assert ui.stats.filtered == 1
+    assert _media_files(str(env / 'u1')) == []

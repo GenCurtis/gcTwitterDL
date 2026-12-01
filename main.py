@@ -15,7 +15,7 @@ if len(sys.argv) > 1 and sys.argv[1].lower().endswith('.json'):
 from tw_dl.user_info import User_info
 from tw_dl.utils import (stamp2time, time2stamp, time_comparison, get_tweet_msecs,
                          get_highest_video_quality, check_user_status, user_result,
-                         is_protected, is_following)
+                         is_protected, is_following, unwrap_tweet, extract_user_names, extract_full_text)
 from tw_dl.config import config
 from tw_dl.api import TwitterAPI, RateLimitError, AuthError, TwitterAPIError, ResponseStructureError
 from tw_dl.csv_writer import CsvWriter
@@ -90,10 +90,15 @@ def get_other_info(_user_info, api):
                   '(用你的 X 账号关注它并通过后即可下载)')
             _user_info.rest_id = result.get('rest_id')
             return 'protected'
+        name, _ = extract_user_names(result)
+        if name is None:
+            raise KeyError('响应里缺少用户昵称(legacy.name / core.name)')
+        legacy = result.get('legacy') or {}
+        counts = result.get('tweet_counts') or {}
         _user_info.rest_id = result['rest_id']
-        _user_info.name = result['legacy']['name']
-        _user_info.statuses_count = result['legacy']['statuses_count']
-        _user_info.media_count = result['legacy']['media_count']
+        _user_info.name = name
+        _user_info.statuses_count = legacy['statuses_count'] if 'statuses_count' in legacy else counts['statuses_count']
+        _user_info.media_count = legacy['media_count'] if 'media_count' in legacy else counts['media_count']
     except (RateLimitError, AuthError, TwitterAPIError) as e:
         print('获取信息失败')
         print(e)
@@ -145,7 +150,7 @@ def get_download_url(_user_info, api):
         names = (getattr(_user_info, 'known_names', None) or (screen_name,)
                  if screen_name == _user_info.screen_name else (screen_name,))
         for idx, m in enumerate(media_list):
-            reason = filter_reason(m, tweet_legacy, rules, names) if rules.active else None
+            reason = filter_reason(m, tweet_legacy, rules, names, text=full_text) if rules.active else None
             if reason:
                 _user_info.stats.filtered += 1
                 if reason.startswith(VIDEO_REASON_PREFIX):
@@ -178,9 +183,7 @@ def get_download_url(_user_info, api):
                 if 'promoted-tweet' in i['entryId']:        # 排除广告
                     continue
                 if 'tweet' in i['entryId']:     # 正常推文
-                    result = i[x_label]['itemContent']['tweet_results']['result']
-                    if 'tweet' in result:       # 适配限制回复账号
-                        result = result['tweet']
+                    result = unwrap_tweet(i[x_label]['itemContent']['tweet_results']['result'])
                     a = result['legacy']
                     frr = [a['favorite_count'], a['retweet_count'], a['reply_count']]
                     tweet_msecs = get_tweet_msecs(result)
@@ -194,23 +197,29 @@ def get_download_url(_user_info, api):
                             name = _user_info.name
                             screen_name = _user_info.screen_name
                             if config.has_likes:
-                                a2 = result['core']['user_results']['result']['legacy']
-                                name = a2['name']
-                                screen_name = a2['screen_name']
+                                u_res = result['core']['user_results']['result']
+                                name, screen_name = extract_user_names(u_res)
+                                if not screen_name:
+                                    raise KeyError('likes 条目缺少作者 screen_name')
                             if 'extended_entities' in a:
                                 # 文件名:时间-推文ID-类型+图序号(推文ID稳定,删帖重拉不漂移;同推文多图可分组)
                                 status_id = result['rest_id']
                                 _photo_lst += media_entries(a, a['extended_entities']['media'], timestr, status_id,
-                                                            tweet_msecs, name, screen_name, a['full_text'], frr)
+                                                            tweet_msecs, name, screen_name, extract_full_text(result), frr)
 
                         elif config.has_retweet:
-                            name = a['retweeted_status_result']['result']['core']['user_results']['result']['legacy']['name']
-                            screen_name = a['retweeted_status_result']['result']['core']['user_results']['result']['legacy']['screen_name']
-                            full_text = a['retweeted_status_result']['result']['legacy']['full_text']
-                            id_str = a['retweeted_status_result']['result']['legacy']['id_str']
+                            # 限制回复/可见性的被转推原推同样包着一层 'tweet'(上游 Issue #145);
+                            # 同时兼容新版 user.core.name/screen_name 与长推文 note_tweet
+                            rt_res = unwrap_tweet(a['retweeted_status_result']['result'])
+                            rt_user = rt_res['core']['user_results']['result']
+                            name, screen_name = extract_user_names(rt_user)
+                            if not screen_name:
+                                raise KeyError('转推条目缺少原作者 screen_name')
+                            rt = rt_res['legacy']
+                            full_text = extract_full_text(rt_res)
+                            id_str = rt_res.get('rest_id') or rt['id_str']
 
-                            if 'extended_entities' in a['retweeted_status_result']['result']['legacy'] and screen_name != _user_info.screen_name:
-                                rt = a['retweeted_status_result']['result']['legacy']
+                            if 'extended_entities' in rt and screen_name != _user_info.screen_name:
                                 _photo_lst += media_entries(rt, rt['extended_entities']['media'], timestr, id_str,
                                                             tweet_msecs, name, screen_name, full_text, frr, suffix='-retweet')
 
@@ -219,9 +228,7 @@ def get_download_url(_user_info, api):
                         break
 
                 elif 'profile-conversation' in i['entryId']:    # 回复的推文(对话线索)
-                    result = i[x_label]['items'][0]['item']['itemContent']['tweet_results']['result']
-                    if 'tweet' in result:
-                        result = result['tweet']
+                    result = unwrap_tweet(i[x_label]['items'][0]['item']['itemContent']['tweet_results']['result'])
                     a = result['legacy']
                     frr = [a['favorite_count'], a['retweet_count'], a['reply_count']]
                     tweet_msecs = get_tweet_msecs(result)
@@ -234,7 +241,8 @@ def get_download_url(_user_info, api):
                         if 'extended_entities' in a:
                             status_id = result['rest_id']
                             _photo_lst += media_entries(a, a['extended_entities']['media'], timestr, status_id,
-                                                        tweet_msecs, _user_info.name, _user_info.screen_name, a['full_text'], frr)
+                                                        tweet_msecs, _user_info.name, _user_info.screen_name,
+                                                        extract_full_text(result), frr)
                     elif not _result[1]:    # 已超出目标时间范围
                         _user_info.start_label = False
                         break

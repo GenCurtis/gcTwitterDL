@@ -29,12 +29,12 @@ DEFAULTS = {
     'autoSync': False,
     'down_log': True,
     'image_format': 'orig',
-    'has_video': False,
+    'has_video': True,
     'log_output': False,
     'max_concurrent_requests': 8,
     'proxy': '',
-    'md_output': True,
-    'media_count_limit': 0,
+    'md_output': False,
+    'media_count_limit': 350,
     'content_dedup': True,
     # 媒体过滤(表情包/反应图,见 tw_dl/filters.py)。默认开启「meme 档 + 所有 GIF」:
     # 这套规则在真实库上预览过(命中 626 个文件),命中清单经人工逐个核对,确实都是表情包。
@@ -162,7 +162,8 @@ class Config:
         if self.time_range and not self.has_likes:
             try:
                 start_time, end_time = self.time_range.split(':')
-                self.start_stamp, self.end_stamp = time2stamp(start_time), time2stamp(end_time)
+                # 右边界包含结束日期当天(加到 23:59:59.999),避免漏掉结束日当天发布的推文
+                self.start_stamp, self.end_stamp = time2stamp(start_time), time2stamp(end_time) + 86399999
             except (ValueError, IndexError) as e:
                 logger.warning(f'time_range 格式错误(应为 YYYY-MM-DD:YYYY-MM-DD): {self.time_range},已使用无限制。错误: {e}')
 

@@ -47,6 +47,44 @@ def time_comparison(now, start, end):
     return [start_down, start_label]
 
 
+def unwrap_tweet(obj):
+    """剥离受限/可见性包装层({'__typename': 'TweetWithVisibilityResults', 'tweet': {...}})。
+    外层推文、转推内层(retweeted_status_result.result)、搜索/详情页条目都会遇到这一层包装。"""
+    if isinstance(obj, dict) and isinstance(obj.get('tweet'), dict):
+        return obj['tweet']
+    return obj
+
+
+def extract_user_names(user_res):
+    """从用户对象中提取 (name, screen_name),兼容旧版 legacy 与新版 core 两个字段位置。
+    两侧都不存在时对应项返回 None(由调用方决定报错还是回退)。"""
+    if not isinstance(user_res, dict):
+        return None, None
+    core = user_res.get('core') or {}
+    legacy = user_res.get('legacy') or {}
+    name = core.get('name') if core.get('name') is not None else legacy.get('name')
+    screen_name = (core.get('screen_name')
+                   if core.get('screen_name') is not None
+                   else legacy.get('screen_name'))
+    return name, screen_name
+
+
+def extract_full_text(tweet_obj, strip_trailing_tco=False):
+    """提取推文完整正文:长推文(>280 字)优先取 note_tweet,普通推文回退 legacy.full_text。
+    strip_trailing_tco=True 时仅剥离末尾附带的媒体短链(避免 split('https://t.co/') 截断正文中间的正常链接)。"""
+    tweet_obj = unwrap_tweet(tweet_obj)
+    if not isinstance(tweet_obj, dict):
+        return ''
+    note = (((tweet_obj.get('note_tweet') or {}).get('note_tweet_results') or {}).get('result') or {})
+    text = note.get('text')
+    if not isinstance(text, str) or not text:
+        legacy = tweet_obj.get('legacy')
+        text = legacy['full_text'] if isinstance(legacy, dict) and isinstance(legacy.get('full_text'), str) else ''
+    if strip_trailing_tco and text:
+        text = re.sub(r'https?://t\.co/\w+\s*$', '', text).strip()
+    return text
+
+
 def get_tweet_msecs(result):
     # 从推文结果中取发布时间毫秒:优先精确时间(legacy.created_at,秒级,UTC);
     # 缺失/格式变动时回退 edit_control 近似(editable_until - 1h,±30min 误差);全部失败返回 None

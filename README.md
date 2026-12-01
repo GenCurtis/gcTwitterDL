@@ -495,7 +495,7 @@ _filter = ""        # 高级搜索:在 https://x.com/search-advanced 组装条�
 
 - **API 每日配额**:GraphQL 调用约消耗「总推数(含转推) / 19」次,媒体下载不计入次数。抛出 `Rate limit exceeded` 就是当日配额耗尽,排除转推能大幅减少消耗。
 - **非官方接口,随时可能失效**:每个接口的 GraphQL query id 硬编码在代码里,失效时需从 x.com 网页端抓取最新值。
-- `tag_down.py` / `reply_down.py` 需要 `X-Client-Transaction-ID`(由 `transaction_generate.py` 生成),偶尔返回无效,重跑一次即可。
+- `tag_down.py` / `reply_down.py` 需要 `X-Client-Transaction-ID`(由 `tw_dl/transaction.py` 按登录态提取页面脚本生成,404 时自动刷新重试;脚本内未填 cookie 时自动复用 `settings.json` 的 `cookie` 与 `proxy`)。
 - Likes 模式不支持时间范围限制。
 - **单个文件下载失败后不会自动补下**:连续 50 次毫无进展才会放弃(有进展就一直续传),放弃后日志里有 `下载失败,已跳过`;
   它不在下载缓存里,但增量起点已经越过它,之后的增量不会再碰到。需要时对该用户执行 `repair` 重扫一遍。
@@ -543,9 +543,10 @@ _filter = ""        # 高级搜索:在 https://x.com/search-advanced 组装条�
 main.py         主入口:按 settings.json 下载指定用户的媒体(含转推/Highlights/Likes)
 sync_down.py    增量拉取 + 用户名单/别名组/状态注册表管理 + 交互式菜单
 scripts/        tag_down / reply_down / text_down / profile_down / transaction_generate / csv_migrate
-tw_dl/          公共包:api / downloader / config / csv_writer / md_writer / cache / state / dedup / utils / logger
+tw_dl/          公共包:api / transaction / downloader / config / csv_writer / md_writer / cache / state / dedup / utils / logger
                 progress(进度事件)/ sync_report(增量结果)
-                filters(表情包过滤规则)/ rename(改名迁移)/ alts(小号发现)/ library(存量库整理与完整性检查)
+                filters(表情包与视频规则)/ rename(改名迁移)/ alts(小号发现)/ library(存量库整理与完整性检查)
+                transcode(AV1 与 WebP 存量压缩)/ originals(重编码原始指纹账本)
 tests/          pytest 纯逻辑测试(无网络):python -m pytest tests
 settings.template.json / users.template.json   配置模板(复制为真实配置后填写)
 ```

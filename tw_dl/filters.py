@@ -243,9 +243,10 @@ def media_video_shape(media):
     return minutes, landscape
 
 
-def filter_reason(media, tweet_legacy, rules, names=()):
+def filter_reason(media, tweet_legacy, rules, names=(), text=None):
     """下载前判定(数据来自 API 的推文 legacy 与 media 实体)→ 过滤原因或 None。
-    names: 发这条推文的账号现在和曾经用过的用户名(视频规则可以限定账号)。"""
+    names: 发这条推文的账号现在和曾经用过的用户名(视频规则可以限定账号)。
+    text: 可选完整推文正文(长推文 note_tweet 由调用方提取传入;未传时回退 tweet_legacy.full_text)。"""
     mtype = media.get('type')
     gif = mtype == 'animated_gif'
     # 旧响应/测试替身可能没有 type:没有 video_info 的就是图片
@@ -255,7 +256,8 @@ def filter_reason(media, tweet_legacy, rules, names=()):
     if reason or photo or gif or not rules.video_rules:
         return reason
     minutes, landscape = media_video_shape(media)
-    return decide_video(rules, names=names, text=tweet_legacy.get('full_text') or '', minutes=minutes, landscape=landscape)
+    body = (tweet_legacy.get('full_text') or '') if text is None else text
+    return decide_video(rules, names=names, text=body, minutes=minutes, landscape=landscape)
 
 
 def image_size(path):
