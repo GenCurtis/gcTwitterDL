@@ -58,7 +58,7 @@ class Violation:
 
 def _iter_py_files(root: pathlib.Path) -> Iterable[Tuple[str, pathlib.Path]]:
     for p in sorted(root.rglob('*.py')):
-        if any(part in ('__pycache__', '.pytest_cache', '.git') for part in p.parts):
+        if any(part in ('__pycache__', '.pytest_cache', '.git', '.venv', 'venv', 'downloads') for part in p.parts):
             continue
         rel = p.relative_to(root).as_posix()
         yield rel, p

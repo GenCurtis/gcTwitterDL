@@ -119,8 +119,8 @@ def advisory_lock(target_path: str, timeout: float = 15.0, stale_after: float = 
                     os.close(fd)
                     acquired_file = True
                     break
-                except FileExistsError:
-                    # 异常强杀遗留陈旧锁自动驱逐
+                except (FileExistsError, PermissionError):
+                    # 锁已存在,或 Windows NTFS 在前一个持有者 os.remove 瞬间的 DELETE_PENDING 态抛 PermissionError
                     try:
                         if time.time() - os.stat(lock_path).st_mtime > stale_after:
                             os.remove(lock_path)
