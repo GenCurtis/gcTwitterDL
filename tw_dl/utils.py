@@ -100,11 +100,18 @@ def extract_user_created_msecs(user_res):
 
 
 def extract_full_text(tweet_obj, strip_trailing_tco=False):
-    """提取推文完整正文:长推文(>280 字)优先取 note_tweet,普通推文回退 legacy.full_text。
+    """提取推文完整正文:X Article 优先取标题+全文/预览,长推文(>280 字)次优先取 note_tweet,普通推文回退 legacy.full_text。
     strip_trailing_tco=True 时仅剥离末尾附带的媒体短链(避免 split('https://t.co/') 截断正文中间的正常链接)。"""
     tweet_obj = unwrap_tweet(tweet_obj)
     if not isinstance(tweet_obj, dict):
         return ''
+    article = (((tweet_obj.get('article') or {}).get('article_results') or {}).get('result') or {})
+    if isinstance(article, dict) and article:
+        art_title = (article.get('title') or '').strip()
+        art_body = (article.get('plain_text') or article.get('preview_text') or '').strip()
+        if art_title or art_body:
+            parts = [p for p in (art_title, art_body) if p]
+            return '\n\n'.join(parts)
     note = (((tweet_obj.get('note_tweet') or {}).get('note_tweet_results') or {}).get('result') or {})
     text = note.get('text')
     if not isinstance(text, str) or not text:

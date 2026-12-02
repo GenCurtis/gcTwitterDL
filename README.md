@@ -12,7 +12,7 @@
 - CSV 记录单文件追加:每个用户固定一个 `{用户名}.csv`,重复运行只追加运行分隔行,定时增量下不会堆积成百上千个 CSV
 - 交互式控制台(Windows):双击 `run_cli.bat`,菜单里就能增量拉取、添加/移除用户、看去重报告
 - 控制台热生效:菜单里加完用户**当场**就拉取并建基线(不必关掉终端重开);外部改过 `users.json`/`settings.json` 用菜单 `8) 重载配置` 立即生效
-- 独立脚本:`tag_down.py`(按 Tag/高级搜索)、`reply_down.py`(评论区)、`text_down.py`(纯文本 CSV)、`profile_down.py`(头像/横幅/简介)
+- 独立脚本:`tag_down.py`(按 Tag/高级搜索)、`reply_down.py`(评论区完整多轮对话链)、`text_down.py`(纯文本与 X Article 全文 CSV)、`profile_down.py`(头像/横幅/简介)、`corpus_down.py`(博主三层高信噪比知识语料采集:X Articles 富文本 Markdown + 原创自串推 + 实质性技术回复)
 - 媒体文件名 `{时间戳}-{推文ID}-img/vid{图序号}`,多图可归组,不受下载顺序影响
 - 内容去重:同用户/别名组内 md5 全局去重,保留最早一份 —— 下载落盘时当场判定,博主重发的旧图旧视频不会再存第二份
 - 落盘前校验:空响应、网页/报错文本不会被存成「图片/视频」(重试几次仍如此则计为失败,以后还会再下)
@@ -104,6 +104,7 @@ python scripts/tag_down.py
 python scripts/reply_down.py
 python scripts/text_down.py
 python scripts/profile_down.py
+python scripts/corpus_down.py --user poteto --since 2025-01-01
 ```
 
 ### 中断侦测与修复(下载到一半被关掉)
