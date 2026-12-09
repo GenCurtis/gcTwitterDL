@@ -38,7 +38,7 @@ from datetime import datetime
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 
 from tw_dl.config import config
-from tw_dl.api import TwitterAPI, RateLimitError, AuthError, TwitterAPIError
+from tw_dl.api import TwitterAPI, RateLimitError, AuthError, TwitterAPIError, format_graphql_errors
 from tw_dl.cache import DownloadCache
 from tw_dl import state as tw_state
 from tw_dl.progress import RunEvent, UserEvent
@@ -157,6 +157,14 @@ def _probe_user_media_page(api, rest_id):
     status = check_user_status(result)
     if status != 'ok':
         return status, None
+    if (isinstance(raw_data, dict) and raw_data.get('errors')
+            and isinstance(result, dict)
+            and 'timeline_v2' not in result and 'timeline' not in result):
+        # 响应带 GraphQL errors 且时间线字段缺失(如未知风控/服务端报错剥离了 timeline_v2):
+        # 不能放行成「无媒体推文,跳过」,归为侦测失败留待重试并打印服务端报错摘要
+        summary = format_graphql_errors(raw_data)
+        print(f'侦测失败(时间线缺失): {summary or "响应含 errors 且缺少 timeline_v2"}')
+        return 'error', None
     return 'ok', raw_data
 
 
@@ -561,7 +569,7 @@ def sync(users=None, force=False):
                 # 侦测阶段撞上配额耗尽/cookie 失效:与拉取阶段同样是全局性失败,立即退出。
                 # 曾归为普通 'error' 继续下一个用户 → 名单里每人再烧 2 次必然失败的请求
                 # (无配额提示的 429 还会逐次退避重试,155 人可空耗数小时),报告里也看不出是全局中止
-                print(f'{user}: 侦测阶段{"API 配额耗尽" if status == "rate_limit" else "认证失败(cookie 失效?)"},'
+                print(f'{user}: 侦测阶段{"API 配额耗尽" if status == "rate_limit" else "认证失败(cookie 失效或账号被锁定)"},'
                       '提前退出,剩余用户本轮不再请求')
                 report.failed.append(user)
                 report.aborted = True
@@ -1542,7 +1550,8 @@ def tweet_owner(api, tweet_id):
         raw = api.get_json(url)
     except RateLimitError:
         return 'rate_limit', None
-    except AuthError:
+    except AuthError as e:
+        print(f'推文 {tweet_id} 查询失败(认证): {e}')
         return 'auth', None
     except TwitterAPIError as e:
         print(f'推文 {tweet_id} 查询失败: {e}')

@@ -16,7 +16,8 @@ from tw_dl.utils import (stamp2time, time2stamp, time_comparison, get_tweet_msec
                          get_highest_video_quality, check_user_status, user_result,
                          is_protected, is_following, unwrap_tweet, extract_user_names, extract_full_text)
 from tw_dl.config import config
-from tw_dl.api import TwitterAPI, RateLimitError, AuthError, TwitterAPIError, ResponseStructureError
+from tw_dl.api import (TwitterAPI, RateLimitError, AuthError, TwitterAPIError,
+                       ResponseStructureError, format_graphql_errors)
 from tw_dl.csv_writer import CsvWriter
 from tw_dl.md_writer import MdWriter
 from tw_dl.cache import DownloadCache
@@ -68,6 +69,7 @@ def get_other_info(_user_info, api):
         _user_info.statuses_count, _user_info.media_count = cached[2], cached[3]
         return 'ok'
     url = 'https://twitter.com/i/api/graphql/xc8f1g7BYqr6VTzTbvNlGw/UserByScreenName?variables={"screen_name":"' + _user_info.screen_name + '","withSafetyModeUserFields":false}&features={"hidden_profile_likes_enabled":false,"hidden_profile_subscriptions_enabled":false,"responsive_web_graphql_exclude_directive_enabled":true,"verified_phone_label_enabled":false,"subscriptions_verification_info_verified_since_enabled":true,"highlights_tweets_tab_ui_enabled":true,"creator_subscriptions_tweet_preview_api_enabled":true,"responsive_web_graphql_skip_user_profile_image_extensions_enabled":false,"responsive_web_graphql_timeline_navigation_enabled":true}&fieldToggles={"withAuxiliaryUserLabels":false}'
+    raw_data = None
     try:
         raw_data = api.get_json(url)
         # 用户名查不到人时 X 返回 {"data": {}}(没有 user 键),不是 result=None:
@@ -109,8 +111,10 @@ def get_other_info(_user_info, api):
             _user_info.last_error = 'structure'
         return 'error'
     except Exception as e:
+        err_summary = format_graphql_errors(raw_data)
+        detail = f'{e} (API errors: {err_summary})' if err_summary else str(e)
         print(f'{_user_info.screen_name}: 获取信息失败(响应结构异常)')
-        print(e)
+        print(detail)
         _user_info.last_error = 'structure'
         return 'error'
     return 'ok'
@@ -288,6 +292,7 @@ def get_download_url(_user_info, api):
         print('获取数据失败')
         print(e)
         raise
+    payload = raw_data
     try:
         if config.has_highlights:  # 亮点模式
             raw_data = raw_data['data']['user']['result']['timeline']['timeline']['instructions'][-1]['entries']
@@ -320,11 +325,13 @@ def get_download_url(_user_info, api):
         if not photo_lst:
             photo_lst.append(True)
     except Exception as e:
+        err_summary = format_graphql_errors(payload)
+        detail = f'{e} (API errors: {err_summary})' if err_summary else str(e)
         print('获取推文信息错误')
-        print(e)
+        print(detail)
         # 结构异常必须与「正常拉完」区分:raise 后 main() 返回 False,
         # sync_down 不会把本次记为已同步(曾把结构变动静默记为完成 → 永不重试 → 内容永久缺失)
-        raise ResponseStructureError(f'响应结构解析失败: {e}') from e
+        raise ResponseStructureError(f'响应结构解析失败: {detail}') from e
     return photo_lst
 
 
@@ -412,6 +419,7 @@ def download_control(_user_info, api, csv_file, md_file, cache_data, redo=None):
                     photo_lst = get_download_url(_user_info, api)
                 except (RateLimitError, AuthError, TwitterAPIError) as e:
                     print(f'拉取中断: {e}')
+                    logger.warning(f'{_user_info.screen_name} 拉取中断: {e}')
                     if isinstance(e, RateLimitError):
                         _user_info.last_error = 'rate_limit'
                     elif isinstance(e, AuthError):

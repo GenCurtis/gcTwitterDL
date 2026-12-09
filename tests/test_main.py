@@ -1400,3 +1400,17 @@ def test_video_rule_matches_keyword_inside_note_tweet(env, monkeypatch):
     assert M.main(ui) is True
     assert ui.stats.filtered == 1
     assert _media_files(str(env / 'u1')) == []
+
+
+def test_structure_error_includes_graphql_errors_summary(env, capsys):
+    # 响应缺少 timeline_v2 且带有未识别 GraphQL errors 时,错误输出必须带出 API errors 摘要而非只剩裸 'timeline_v2'
+    bad_page = {
+        'data': {'user': {'result': {'__typename': 'User'}}},
+        'errors': [{'code': 999, 'message': 'Future X access error'}],
+    }
+    PAGE_Q.extend([_info(), bad_page])
+    ui = User_info('u1')
+    assert M.main(ui) is False
+    assert ui.last_error == 'structure'
+    out = capsys.readouterr().out
+    assert 'timeline_v2' in out and 'code=999: Future X access error' in out
