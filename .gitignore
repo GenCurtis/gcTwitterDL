@@ -8,5 +8,6 @@ settings.json
 downloads/
 settings.json.bak
 users.json
+corpus_watchlist.json
 AGENTS.md
 docs/

@@ -27,6 +27,8 @@ from .utils import (
 # GraphQL 查询 ID 与公共开关(统一开启 X Article 富文本与纯文本开关)
 SEARCH_TIMELINE_QUERY_ID = 'AIdc203rPpK_k_2KWSdm7g'
 TWEET_DETAIL_QUERY_ID = '_8aYOgEDz35BrBcBal1-_w'
+USER_TWEETS_QUERY_ID = '9zyyd1hebl7oNWIPdA8HRw'
+USER_BY_SCREEN_NAME_QUERY_ID = 'xc8f1g7BYqr6VTzTbvNlGw'
 
 GRAPHQL_COMMON_FEATURES: Dict[str, bool] = {
     'rweb_video_screen_enabled': False,
@@ -164,6 +166,57 @@ def build_tweet_detail_url(
         f'?variables={quote(json.dumps(variables, separators=(",", ":")))}'
         f'&features={quote(json.dumps(GRAPHQL_COMMON_FEATURES, separators=(",", ":")))}'
         f'&fieldToggles={quote(json.dumps(ARTICLE_FIELD_TOGGLES, separators=(",", ":")))}'
+    )
+
+
+def build_user_tweets_url(
+    rest_id: str,
+    cursor: str = '',
+    count: int = 20,
+    query_id: str = USER_TWEETS_QUERY_ID,
+) -> str:
+    """构造 UserTweets GraphQL URL(开启 X Article 富文本开关,独立于 SearchTimeline 限流桶)。"""
+    variables: Dict[str, Any] = {
+        'userId': str(rest_id),
+        'count': count,
+        'includePromotedContent': False,
+        'withQuickPromoteEligibilityTweetFields': True,
+        'withVoice': True,
+        'withV2Timeline': True,
+    }
+    if cursor:
+        variables['cursor'] = cursor
+    return (
+        f'https://x.com/i/api/graphql/{query_id}/UserTweets'
+        f'?variables={quote(json.dumps(variables, separators=(",", ":")))}'
+        f'&features={quote(json.dumps(GRAPHQL_COMMON_FEATURES, separators=(",", ":")))}'
+        f'&fieldToggles={quote(json.dumps(ARTICLE_FIELD_TOGGLES, separators=(",", ":")))}'
+    )
+
+
+def build_user_by_screen_name_url(
+    screen_name: str,
+    query_id: str = USER_BY_SCREEN_NAME_QUERY_ID,
+) -> str:
+    """构造 UserByScreenName GraphQL URL(用于首次缓存 rest_id)。"""
+    variables = {'screen_name': screen_name, 'withSafetyModeUserFields': False}
+    features = {
+        'hidden_profile_likes_enabled': False,
+        'hidden_profile_subscriptions_enabled': False,
+        'responsive_web_graphql_exclude_directive_enabled': True,
+        'verified_phone_label_enabled': False,
+        'subscriptions_verification_info_verified_since_enabled': True,
+        'highlights_tweets_tab_ui_enabled': True,
+        'creator_subscriptions_tweet_preview_api_enabled': True,
+        'responsive_web_graphql_skip_user_profile_image_extensions_enabled': False,
+        'responsive_web_graphql_timeline_navigation_enabled': True,
+    }
+    toggles = {'withAuxiliaryUserLabels': False}
+    return (
+        f'https://x.com/i/api/graphql/{query_id}/UserByScreenName'
+        f'?variables={quote(json.dumps(variables, separators=(",", ":")))}'
+        f'&features={quote(json.dumps(features, separators=(",", ":")))}'
+        f'&fieldToggles={quote(json.dumps(toggles, separators=(",", ":")))}'
     )
 
 
@@ -796,6 +849,67 @@ def parse_search_timeline_page(raw_data: Any) -> Tuple[List[Dict[str, Any]], Opt
                 if rec is not None:
                     records.append(rec)
     return records, bottom_cursor
+
+
+def parse_user_tweets_page(raw_data: Any) -> Tuple[List[Dict[str, Any]], List[Dict[str, Any]], Optional[str]]:
+    """解析 UserTweets 单页响应,返回 (时间线推文列表, 置顶推文列表, 下一页 cursor 或 None)。"""
+    records: List[Dict[str, Any]] = []
+    pinned: List[Dict[str, Any]] = []
+    bottom_cursor: Optional[str] = None
+    try:
+        user_res = raw_data['data']['user']['result']
+        tl = user_res.get('timeline_v2') or user_res.get('timeline') or {}
+        instructions = (tl.get('timeline') or {}).get('instructions') or ()
+    except (KeyError, TypeError, AttributeError):
+        return records, pinned, bottom_cursor
+
+    for ins in instructions:
+        if not isinstance(ins, dict):
+            continue
+        if ins.get('type') == 'TimelinePinEntry':
+            ent = ins.get('entry') or {}
+            try:
+                raw_tw = ent['content']['itemContent']['tweet_results']['result']
+            except (KeyError, TypeError):
+                continue
+            rec = extract_tweet_record(raw_tw)
+            if rec is not None:
+                pinned.append(rec)
+            continue
+
+        for entry in ins.get('entries') or ():
+            if not isinstance(entry, dict):
+                continue
+            eid = entry.get('entryId') or ''
+            if 'promoted' in eid:
+                continue
+            content = entry.get('content') or {}
+            if 'cursor-bottom' in eid or content.get('cursorType') == 'Bottom':
+                bottom_cursor = content.get('value') or bottom_cursor
+                continue
+            if eid.startswith('tweet-'):
+                try:
+                    raw_tw = content['itemContent']['tweet_results']['result']
+                except (KeyError, TypeError):
+                    continue
+                rec = extract_tweet_record(raw_tw)
+                if rec is not None:
+                    records.append(rec)
+            elif 'profile-conversation' in eid or isinstance(content.get('items'), list):
+                for it in content.get('items') or ():
+                    if not isinstance(it, dict):
+                        continue
+                    if 'promoted' in (it.get('entryId') or ''):
+                        continue
+                    try:
+                        raw_tw = it['item']['itemContent']['tweet_results']['result']
+                    except (KeyError, TypeError):
+                        continue
+                    rec = extract_tweet_record(raw_tw)
+                    if rec is not None:
+                        records.append(rec)
+
+    return records, pinned, bottom_cursor
 
 
 def parse_tweet_detail(raw_data: Any, focal_tweet_id: str) -> Dict[str, Any]:

@@ -1,0 +1,35 @@
+{
+  "_info": "语料增量雷达观察名单模板: 复制为 corpus_watchlist.json(已加入 .gitignore) 后填入待追踪作者。常态下 UserTweets 每账号仅耗 1 次 API 调用。",
+  "tiers": {
+    "S": {
+      "cadence_days": 1,
+      "min_bookmarks": 100,
+      "min_chars": 400,
+      "fetch_article_qa": true,
+      "description": "核心纵向锚点作者: 每日检查, 捕获全部新 X Articles 与高信噪比原创串推"
+    },
+    "A": {
+      "cadence_days": 1,
+      "min_bookmarks": 150,
+      "min_chars": 500,
+      "fetch_article_qa": true,
+      "description": "高权重横向实证作者: 每日检查新长文与高收藏长串推"
+    },
+    "B": {
+      "cadence_days": 7,
+      "min_bookmarks": 300,
+      "min_chars": 600,
+      "fetch_article_qa": true,
+      "description": "选择性观察作者: 每周检查, 仅聚焦长文与高阈值机制串推"
+    }
+  },
+  "sources": [
+    {
+      "handle": "example_researcher",
+      "rest_id": "",
+      "tier": "S",
+      "collection": "agent-playbook",
+      "notes": "示例条目, 替换为实际 X 用户名"
+    }
+  ]
+}

@@ -16,7 +16,12 @@ class TwitterAPIError(Exception):
 
 
 class RateLimitError(TwitterAPIError):
-    """API 当日配额耗尽(429 / 响应含 'Rate limit exceeded')"""
+    """API 配额/窗口限流(429 / 响应含 'Rate limit exceeded' / GraphQL code=88)"""
+
+    def __init__(self, message, status_code=None, response_text=None, reset_at=None, remaining=None):
+        super().__init__(message, status_code=status_code, response_text=response_text)
+        self.reset_at = reset_at
+        self.remaining = remaining
 
 
 class AuthError(TwitterAPIError):
@@ -77,7 +82,7 @@ def format_graphql_errors(payload, max_items=2):
     return '; '.join(parts)
 
 
-def raise_for_graphql_errors(payload, status_code=200, response_text=None):
+def raise_for_graphql_errors(payload, status_code=200, response_text=None, reset_at=None, remaining=None):
     """检查 GraphQL errors 中的全局性账号/凭据/限流错误,避免 HTTP 200 锁号被误判为响应结构异常或静默跳过。
 
     只拦截明确属于调用方自身凭据/账号的错误码(如 326 临时锁号、64 本号封禁、32/89/239/353 凭据失效、88 限流);
@@ -110,7 +115,13 @@ def raise_for_graphql_errors(payload, status_code=200, response_text=None):
         if code_int == 88:
             err_msg = 'API 次数已超限(code=88,当日配额耗尽)'
             logger.warning(err_msg)
-            raise RateLimitError(err_msg, status_code, response_text)
+            raise RateLimitError(
+                err_msg,
+                status_code,
+                response_text,
+                reset_at=reset_at,
+                remaining=remaining,
+            )
 
 
 class TwitterAPI:
@@ -131,6 +142,8 @@ class TwitterAPI:
         # GraphQL 调用次数(配额消耗口径):在 get_json 里统一累加,
         # 让「本次运行花了多少次 API」不依赖调用方是否记得手动统计
         self.call_count = 0
+        # 最近一次响应的限流头快照(x-rate-limit-limit / remaining / reset)
+        self.last_rate_limit = None
 
     def close(self):
         self.client.close()
@@ -152,6 +165,25 @@ class TwitterAPI:
         好让测试能直接验证这个计数(它就是配额消耗的唯一权威口径)。"""
         self.call_count += 1
 
+    @staticmethod
+    def _parse_rate_limit_headers(headers):
+        """从响应头提取 x-rate-limit-* 整型字段;缺省时返回 None。"""
+        if not headers:
+            return None
+        parsed = {}
+        for key, field in (
+            ('x-rate-limit-limit', 'limit'),
+            ('x-rate-limit-remaining', 'remaining'),
+            ('x-rate-limit-reset', 'reset'),
+        ):
+            raw = headers.get(key)
+            if raw is not None:
+                try:
+                    parsed[field] = int(raw)
+                except (TypeError, ValueError):
+                    pass
+        return parsed or None
+
     def get_json(self, url, retries=5):
         """同步 API 调用:网络错误/5xx 退避重试;配额耗尽立即抛 RateLimitError;
         401/403 抛 AuthError;其余抛 TwitterAPIError。
@@ -172,28 +204,52 @@ class TwitterAPI:
                 time.sleep(wait)
                 continue
 
+            rl_info = self._parse_rate_limit_headers(getattr(response, 'headers', None))
+            if rl_info:
+                self.last_rate_limit = rl_info
+            reset_at = rl_info.get('reset') if rl_info else None
+            remaining = rl_info.get('remaining') if rl_info else None
+
             if response.status_code == 200:
                 try:
                     payload = response.json()
                 except ValueError:
                     raise TwitterAPIError('响应不是合法 JSON', 200, response.text[:500])
                 # X 锁号(code=326)等风控/鉴权失败常返回 HTTP 200 + GraphQL errors,必须在解析前拦截
-                raise_for_graphql_errors(payload, 200, response.text[:500])
+                raise_for_graphql_errors(
+                    payload,
+                    200,
+                    response.text[:500],
+                    reset_at=reset_at,
+                    remaining=remaining,
+                )
                 return payload
 
             if response.status_code in (401, 403):
                 try:
-                    raise_for_graphql_errors(response.json(), response.status_code, response.text[:500])
+                    raise_for_graphql_errors(
+                        response.json(),
+                        response.status_code,
+                        response.text[:500],
+                        reset_at=reset_at,
+                        remaining=remaining,
+                    )
                 except ValueError:
                     pass
                 raise AuthError('认证失败,请检查 cookie(auth_token/ct0)', response.status_code, response.text[:500])
 
             if response.status_code == 429 or (response.status_code != 200 and 'Rate limit exceeded' in response.text):
                 # 注意:仅在非 200 响应里匹配限流文本——200 响应体里的推文内容可能恰好含该字样,误判会中止整个任务
-                if 'Rate limit exceeded' in response.text:
-                    raise RateLimitError('API 次数已超限(当日配额耗尽)', 429, response.text[:500])
+                if 'Rate limit exceeded' in response.text or remaining == 0:
+                    raise RateLimitError(
+                        'API 次数已超限(窗口/当日配额耗尽)',
+                        429,
+                        response.text[:500],
+                        reset_at=reset_at,
+                        remaining=remaining,
+                    )
                 # 无配额提示的 429:瞬时限流,退避重试
-                last_err = RateLimitError('HTTP 429', 429, response.text[:500])
+                last_err = RateLimitError('HTTP 429', 429, response.text[:500], reset_at=reset_at, remaining=remaining)
                 time.sleep(2 * (2 ** attempt))
                 continue
 
