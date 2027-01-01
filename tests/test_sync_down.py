@@ -4,10 +4,11 @@
 import json
 import os
 
+import httpx
 import pytest
 
 import sync_down
-from tw_dl.api import AuthError, RateLimitError
+from tw_dl.api import AuthError, RateLimitError, TwitterAPI
 
 
 def _media_raw(latest_id, typename='User'):
@@ -1790,3 +1791,72 @@ def test_menu_add_private_account_says_so(env, monkeypatch, capsys):
     assert "已登记封号/不存在状态,后续 sync 直接跳过: ['banned']" in out
     st = _read_state(env)
     assert st['priv']['status'] == 'protected' and st['banned']['status'] == 'suspended'
+
+
+def test_locked_account_200_aborts_sync_immediately_without_skipping(env, monkeypatch, capsys):
+    # 回归(实测 Ali_Wex 锁号盲区):X 锁号返回 HTTP 200 + code=326,且 UserMedia 缺少 timeline_v2。
+    # 走真实 TwitterAPI.get_json 时必须第一时间判为全局 auth 失败并中止整轮,
+    # 绝不能把名单里所有账号误判成「无媒体推文,跳过」空烧一整轮 API
+    monkeypatch.setattr(sync_down.config, 'user_lst', 'u1,u2,u3')
+    _state(env, {u: {'rest_id': str(i + 1), 'latest_media_id': 500} for i, u in enumerate(('u1', 'u2', 'u3'))})
+    calls = []
+    locked_body = {
+        'data': {'user': {'result': {'__typename': 'User'}}},
+        'errors': [{
+            'code': 326,
+            'bounce': {'bounce_location': 'https://twitter.com/account/access', 'sub_error_code': 0},
+            'message': 'Authorization: Denied by access control: this account is temporarily locked.',
+        }],
+    }
+
+    def handler(req):
+        calls.append(str(req.url))
+        return httpx.Response(200, json=locked_body)
+
+    monkeypatch.setattr(sync_down, 'TwitterAPI',
+                        lambda cookie, proxy=None: TwitterAPI(cookie, proxy=proxy, transport=httpx.MockTransport(handler)))
+    monkeypatch.setattr(sync_down, 'main', lambda ui: pytest.fail('锁号时不应进入拉取'))
+    r = sync_down.sync()
+    assert len(calls) == 1
+    assert r.aborted is True and r.abort_reason == 'auth'
+    assert r.failed == ['u1'] and r.pending == ['u2', 'u3'] and r.skipped == []
+    out = capsys.readouterr().out
+    assert '326' in out and 'https://twitter.com/account/access' in out
+
+
+def test_locked_account_200_on_force_add_aborts_as_auth_not_structure(env, monkeypatch):
+    # 模拟 sync_down.py add 新用户(force=True)遇锁号:
+    # 即使 UserByScreenName 带回了基础资料,只要带 code=326 就当场按 auth 中止,不会再进 main() 报 'timeline_v2'
+    calls = []
+    locked_user = {
+        'data': {'user': {'result': {'__typename': 'User', 'rest_id': '1408622808033337351',
+                                     'legacy': {'name': 'Ali', 'statuses_count': 10, 'media_count': 5}}}},
+        'errors': [{'code': 326, 'bounce': {'bounce_location': 'https://twitter.com/account/access'}}],
+    }
+
+    def handler(req):
+        calls.append(str(req.url))
+        return httpx.Response(200, json=locked_user)
+
+    monkeypatch.setattr(sync_down, 'TwitterAPI',
+                        lambda cookie, proxy=None: TwitterAPI(cookie, proxy=proxy, transport=httpx.MockTransport(handler)))
+    monkeypatch.setattr(sync_down, 'main', lambda ui: pytest.fail('锁号时不应进入 main()'))
+    r = sync_down.sync(users=['Ali_Wex'], force=True)
+    assert len(calls) == 1
+    assert r.aborted is True and r.abort_reason == 'auth'
+    assert r.failed == ['Ali_Wex']
+
+
+def test_probe_user_media_unknown_error_stripping_timeline_fails_instead_of_skip(env, monkeypatch, capsys):
+    # 纵深防御:即使未来 X 换了未知错误码导致 UserMedia 缺少 timeline_v2,
+    # 也不得误判成「无媒体推文,跳过」,而应归为侦测失败并打印服务端报错摘要
+    _state(env, {'u1': {'rest_id': '123', 'latest_media_id': 500}})
+    FakeAPI.payloads = [{
+        'data': {'user': {'result': {'__typename': 'User'}}},
+        'errors': [{'code': 999, 'path': ['user', 'result', 'timeline_v2'], 'message': 'New access gate'}],
+    }]
+    monkeypatch.setattr(sync_down, 'main', lambda ui: pytest.fail('侦测失败不应进入拉取'))
+    r = sync_down.sync()
+    assert r.failed == ['u1'] and r.skipped == []
+    out = capsys.readouterr().out
+    assert 'code=999: New access gate' in out

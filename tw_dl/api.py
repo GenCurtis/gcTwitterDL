@@ -20,12 +20,97 @@ class RateLimitError(TwitterAPIError):
 
 
 class AuthError(TwitterAPIError):
-    """cookie 失效或缺少 ct0(401/403)"""
+    """cookie 失效、缺少 ct0(401/403)或登录账号被风控锁定/封禁(GraphQL code=326/64/32/89/239/353)"""
 
 
 class ResponseStructureError(TwitterAPIError):
     """API 响应结构与预期不符(非官方 API 结构变动):调用方不应把本次拉取记为完成,
     应中断并允许下次重试——宁可重试耗配额,不可静默丢内容"""
+
+
+# GraphQL errors 中明确代表「当前登录凭据失效」的错误码(绝不包含 179/136/63 这类目标用户侧权限/封号码)
+_AUTH_ERROR_CODES = frozenset({32, 89, 239, 353})
+
+
+def _extract_error_fields(err):
+    """从单条 GraphQL error 对象提取 (code_int, bounce_location, message);兼容顶层与 extensions 两种位置。"""
+    ext = err.get('extensions') if isinstance(err.get('extensions'), dict) else {}
+    raw_code = err.get('code') if err.get('code') is not None else ext.get('code')
+    try:
+        code_int = int(raw_code) if raw_code is not None and not isinstance(raw_code, bool) else None
+    except (TypeError, ValueError):
+        code_int = None
+    bounce = err.get('bounce') if isinstance(err.get('bounce'), dict) else (
+        ext.get('bounce') if isinstance(ext.get('bounce'), dict) else {}
+    )
+    bounce_loc = bounce.get('bounce_location') if isinstance(bounce.get('bounce_location'), str) else ''
+    msg = str(err.get('message') or '').strip()
+    return code_int, bounce_loc, msg
+
+
+def format_graphql_errors(payload, max_items=2):
+    """提取 GraphQL 响应中的简短 errors 摘要,避免结构解析失败时只剩一个裸 KeyError。"""
+    if not isinstance(payload, dict):
+        return ''
+    errors = payload.get('errors')
+    if not isinstance(errors, list) or not errors:
+        return ''
+    parts = []
+    for err in errors:
+        if not isinstance(err, dict):
+            continue
+        code_int, _bounce_loc, msg = _extract_error_fields(err)
+        if not msg:
+            msg = str(err.get('name') or '').strip()
+        if len(msg) > 160:
+            msg = msg[:157] + '...'
+        if code_int is not None and msg:
+            piece = f'code={code_int}: {msg}'
+        elif code_int is not None:
+            piece = f'code={code_int}'
+        else:
+            piece = msg
+        if piece and piece not in parts:
+            parts.append(piece)
+        if len(parts) >= max_items:
+            break
+    return '; '.join(parts)
+
+
+def raise_for_graphql_errors(payload, status_code=200, response_text=None):
+    """检查 GraphQL errors 中的全局性账号/凭据/限流错误,避免 HTTP 200 锁号被误判为响应结构异常或静默跳过。
+
+    只拦截明确属于调用方自身凭据/账号的错误码(如 326 临时锁号、64 本号封禁、32/89/239/353 凭据失效、88 限流);
+    对子字段局部报错、服务端瞬时错误以及目标账号侧错误(179/136/63 等)一律放行。"""
+    if not isinstance(payload, dict):
+        return
+    errors = payload.get('errors')
+    if not isinstance(errors, list) or not errors:
+        return
+
+    parsed = [_extract_error_fields(err) for err in errors if isinstance(err, dict)]
+    for code_int, bounce_loc, msg in parsed:
+        if (code_int == 326
+                or '/account/access' in bounce_loc
+                or 'account is temporarily locked' in msg.lower()):
+            unlock_url = bounce_loc or 'https://x.com/account/access'
+            err_msg = f'当前登录的 X 账号被临时锁定(code=326),请先在浏览器打开 {unlock_url} 完成解锁后再运行'
+            logger.warning(err_msg)
+            raise AuthError(err_msg, status_code, response_text)
+    for code_int, _bounce_loc, _msg in parsed:
+        if code_int == 64:
+            err_msg = '当前登录的 X 账号已被封禁(code=64),无法继续调用接口'
+            logger.warning(err_msg)
+            raise AuthError(err_msg, status_code, response_text)
+        if code_int in _AUTH_ERROR_CODES:
+            err_msg = f'认证失败(code={code_int}),请检查或更新 settings.json 中的 cookie(auth_token/ct0)'
+            logger.warning(err_msg)
+            raise AuthError(err_msg, status_code, response_text)
+    for code_int, _bounce_loc, _msg in parsed:
+        if code_int == 88:
+            err_msg = 'API 次数已超限(code=88,当日配额耗尽)'
+            logger.warning(err_msg)
+            raise RateLimitError(err_msg, status_code, response_text)
 
 
 class TwitterAPI:
@@ -89,11 +174,18 @@ class TwitterAPI:
 
             if response.status_code == 200:
                 try:
-                    return response.json()
+                    payload = response.json()
                 except ValueError:
                     raise TwitterAPIError('响应不是合法 JSON', 200, response.text[:500])
+                # X 锁号(code=326)等风控/鉴权失败常返回 HTTP 200 + GraphQL errors,必须在解析前拦截
+                raise_for_graphql_errors(payload, 200, response.text[:500])
+                return payload
 
             if response.status_code in (401, 403):
+                try:
+                    raise_for_graphql_errors(response.json(), response.status_code, response.text[:500])
+                except ValueError:
+                    pass
                 raise AuthError('认证失败,请检查 cookie(auth_token/ct0)', response.status_code, response.text[:500])
 
             if response.status_code == 429 or (response.status_code != 200 and 'Rate limit exceeded' in response.text):
