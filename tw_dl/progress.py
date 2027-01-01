@@ -21,14 +21,18 @@ from dataclasses import asdict, dataclass, field
 @dataclass
 class RunStats:
     """一次拉取(一个用户)的计数。挂在 User_info 上,随该次运行生灭。"""
-    api_calls: int = 0        # GraphQL/API 调用次数 ≈ 配额消耗(最重要的一个数)
-    media_seen: int = 0       # 解析到的媒体条目数(即使已被缓存跳过也算,见 main.py 的计数位置)
-    downloaded: int = 0       # 成功落盘的文件数
-    deduped: int = 0          # 内容重复被丢弃(CSV 仍记录该推文)
-    failed: int = 0           # 下载失败(已放弃)
-    filtered: int = 0         # 被过滤规则跳过、根本没下载的媒体数(表情包等,见 tw_dl/filters.py)
+    api_calls: int = 0          # GraphQL/API 调用次数 ≈ 配额消耗(最重要的一个数)
+    media_seen: int = 0         # 解析到的媒体条目数(即使已被缓存跳过也算,见 main.py 的计数位置)
+    downloaded: int = 0         # 成功落盘的文件数
+    downloaded_images: int = 0  # 成功落盘的图片数
+    downloaded_videos: int = 0  # 成功落盘的视频数
+    bytes_downloaded: int = 0   # 成功落盘的总字节数
+    cached: int = 0             # 命中下载缓存(cache_data.log)跳过的文件数
+    deduped: int = 0            # 内容重复被丢弃(CSV 仍记录该推文)
+    failed: int = 0             # 下载失败(已放弃)
+    filtered: int = 0           # 被过滤规则跳过、根本没下载的媒体数(表情包等,见 tw_dl/filters.py)
     started_at: float = field(default_factory=time.time)
-    finished_at: float = 0.0  # 0 = 未结束
+    finished_at: float = 0.0    # 0 = 未结束
 
     @property
     def elapsed(self):
@@ -49,6 +53,10 @@ class RunStats:
         self.api_calls = 0
         self.media_seen = 0
         self.downloaded = 0
+        self.downloaded_images = 0
+        self.downloaded_videos = 0
+        self.bytes_downloaded = 0
+        self.cached = 0
         self.deduped = 0
         self.failed = 0
         self.filtered = 0
@@ -61,6 +69,10 @@ class RunStats:
         self.api_calls += other.api_calls
         self.media_seen += other.media_seen
         self.downloaded += other.downloaded
+        self.downloaded_images += other.downloaded_images
+        self.downloaded_videos += other.downloaded_videos
+        self.bytes_downloaded += other.bytes_downloaded
+        self.cached += other.cached
         self.deduped += other.deduped
         self.failed += other.failed
         self.filtered += other.filtered
@@ -106,6 +118,11 @@ class UserEvent(Event):
     detail: str = ''
     api_calls: int = 0
     downloaded: int = 0
+    cached: int = 0
+    deduped: int = 0
+    filtered: int = 0
+    failed: int = 0
+    bytes_downloaded: int = 0
     elapsed: float = 0.0      # 该用户耗时(秒)
 
 
@@ -159,3 +176,57 @@ def emit(ui, event):
     except Exception as e:  # 渲染层的问题绝不能中断下载
         from .logger import logger
         logger.warning(f'事件处理方出错(已忽略): {e}')
+
+
+_VIDEO_EXTS = ('.mp4', '.mov', '.webm', '.mkv', '.m4v')
+
+
+def is_video_filename(filename):
+    """根据落盘文件名判断是否为视频(用于统计图/视频分类)。"""
+    return bool(filename) and str(filename).lower().endswith(_VIDEO_EXTS)
+
+
+def format_bytes(num_bytes):
+    """字节数 → 人类可读紧凑串(0B / 512B / 12.3KB / 1.4MB / 2.35GB)。"""
+    size = max(0, int(num_bytes or 0))
+    if size < 1024:
+        return f'{size}B'
+    if size < 1024 * 1024:
+        return f'{size / 1024:.1f}KB'
+    if size < 1024 ** 3:
+        return f'{size / (1024 * 1024):.1f}MB'
+    return f'{size / (1024 ** 3):.2f}GB'
+
+
+def format_download_detail(stats):
+    """新落盘的细粒度括号说明,如 '(2图 1视频, 18.2MB)';无明细返回空串。"""
+    if stats.downloaded <= 0:
+        return ''
+    types = []
+    if stats.downloaded_images:
+        types.append(f'{stats.downloaded_images}图')
+    if stats.downloaded_videos:
+        types.append(f'{stats.downloaded_videos}视频')
+    parts = []
+    if types:
+        parts.append(' '.join(types))
+    if stats.bytes_downloaded > 0:
+        parts.append(format_bytes(stats.bytes_downloaded))
+    return f'({", ".join(parts)})' if parts else ''
+
+
+def format_stats_breakdown(stats, *, kv_sep='=', item_sep=', ', download_unit='', always_show_all=False):
+    """把 RunStats 格式化为清晰的控制台拆解串:
+    新下载(含图/视频数与体积)始终展示;缓存跳过/去重/过滤/失败默认仅非零项展示,
+    always_show_all=True 时全部展示(适合批次总汇总)。"""
+    detail = format_download_detail(stats)
+    parts = [f'新下载{kv_sep}{stats.downloaded}{download_unit}{detail}']
+    for label, val in (
+        ('缓存跳过', stats.cached),
+        ('去重', stats.deduped),
+        ('过滤', stats.filtered),
+        ('失败', stats.failed),
+    ):
+        if always_show_all or val > 0:
+            parts.append(f'{label}{kv_sep}{val}')
+    return item_sep.join(parts)

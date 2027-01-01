@@ -7,7 +7,8 @@ import os
 from types import SimpleNamespace
 
 import sync_down
-from tw_dl.progress import (EventCollector, MediaEvent, RunEvent, RunStats, UserEvent, emit)
+from tw_dl.progress import (EventCollector, MediaEvent, RunEvent, RunStats, UserEvent, emit,
+                            format_bytes, format_download_detail, format_stats_breakdown, is_video_filename)
 from tw_dl.downloader import download_many
 from tw_dl.sync_report import ReportCollector, SyncReport, UserOutcome
 
@@ -750,3 +751,83 @@ def test_report_collector_puts_protected_into_inactive():
     c(SimpleNamespace(kind='user', screen_name='u', status='protected', detail='',
                       api_calls=0, downloaded=0, elapsed=0.0))
     assert c.outcomes['u'].bucket == 'inactive' and c.outcomes['u'].status == 'protected'
+
+
+# ---------- 细粒度统计与格式化 ----------
+
+def test_run_stats_detailed_fields_reset_and_merge():
+    a = RunStats(downloaded=2, downloaded_images=1, downloaded_videos=1,
+                 bytes_downloaded=1500, cached=3, deduped=1, filtered=2, failed=1)
+    b = RunStats(downloaded=1, downloaded_images=1, bytes_downloaded=500, cached=2)
+    a.merge(b)
+    assert (a.downloaded, a.downloaded_images, a.downloaded_videos,
+            a.bytes_downloaded, a.cached) == (3, 2, 1, 2000, 5)
+    d = a.as_dict()
+    assert d['cached'] == 5 and d['downloaded_images'] == 2 and d['downloaded_videos'] == 1
+    assert d['bytes_downloaded'] == 2000
+    a.reset()
+    assert (a.downloaded_images, a.downloaded_videos, a.bytes_downloaded, a.cached) == (0, 0, 0, 0)
+
+
+def test_format_bytes_and_video_detection():
+    assert format_bytes(0) == '0B'
+    assert format_bytes(-5) == '0B'
+    assert format_bytes(512) == '512B'
+    assert format_bytes(1536) == '1.5KB'
+    assert format_bytes(1024 * 1024 * 2) == '2.0MB'
+    assert format_bytes(1024 ** 3 * 3) == '3.00GB'
+    assert is_video_filename('a-vid0.mp4') is True
+    assert is_video_filename('A-VID0.MP4') is True
+    assert is_video_filename('a-img0.jpg') is False
+    assert is_video_filename('') is False
+
+
+def test_format_download_detail_and_stats_breakdown():
+    # 新下载 0 时不附括号;非零的次要项(缓存跳过/去重/过滤/失败)按需展示
+    s0 = RunStats(cached=2)
+    assert format_download_detail(s0) == ''
+    assert format_stats_breakdown(s0) == '新下载=0, 缓存跳过=2'
+
+    # 混合图/视频 + 体积 + 多桶拆分
+    s1 = RunStats(downloaded=3, downloaded_images=2, downloaded_videos=1,
+                  bytes_downloaded=int(18.2 * 1024 * 1024), cached=3, deduped=1, filtered=5)
+    assert format_download_detail(s1) == '(2图 1视频, 18.2MB)'
+    assert format_stats_breakdown(s1) == '新下载=3(2图 1视频, 18.2MB), 缓存跳过=3, 去重=1, 过滤=5'
+    assert format_stats_breakdown(s1, kv_sep=' ', item_sep=' | ') == (
+        '新下载 3(2图 1视频, 18.2MB) | 缓存跳过 3 | 去重 1 | 过滤 5'
+    )
+    assert format_stats_breakdown(s1, kv_sep=' ', item_sep=' / ', download_unit=' 份', always_show_all=True) == (
+        '新下载 3 份(2图 1视频, 18.2MB) / 缓存跳过 3 / 去重 1 / 过滤 5 / 失败 0'
+    )
+
+    # 手工仅设 downloaded 无明细时优雅降级
+    assert format_download_detail(RunStats(downloaded=4)) == ''
+
+
+def test_report_collector_preserves_detailed_user_stats():
+    c = ReportCollector()
+    c(UserEvent(screen_name='u1', status='done', api_calls=1, downloaded=2,
+                cached=3, deduped=1, filtered=4, failed=0, bytes_downloaded=2048, elapsed=1.5))
+    o = c.outcomes['u1']
+    assert (o.downloaded, o.cached, o.deduped, o.filtered, o.failed, o.bytes_downloaded) == (2, 3, 1, 4, 0, 2048)
+
+
+def test_sync_console_summary_shows_breakdown(env, monkeypatch, capsys):
+    # sync 末尾汇总区分「新下载」与「缓存跳过/去重/过滤/失败」,不再把去重混进下载总数
+    _state(env, {'u1': {'rest_id': '1', 'latest_media_id': 500}})
+    FakeAPI.payloads = [_media_raw(600)]
+
+    def fake_main(ui):
+        ui.stats.downloaded = 2
+        ui.stats.downloaded_images = 1
+        ui.stats.downloaded_videos = 1
+        ui.stats.bytes_downloaded = 2 * 1024 * 1024
+        ui.stats.cached = 3
+        ui.stats.deduped = 1
+        ui.stats.filtered = 4
+        return True
+
+    monkeypatch.setattr(sync_down, 'main', fake_main)
+    sync_down.sync()
+    out = capsys.readouterr().out
+    assert '新下载 2 份(1图 1视频, 2.0MB) / 缓存跳过 3 / 去重 1 / 过滤 4 / 失败 0' in out
