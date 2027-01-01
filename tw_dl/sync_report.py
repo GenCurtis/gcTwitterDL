@@ -26,6 +26,11 @@ class UserOutcome:
     detail: str = ''      # 人类可读原因
     api_calls: int = 0    # 该用户消耗的 API 次数(≈配额)
     downloaded: int = 0   # 该用户本次落盘文件数
+    cached: int = 0       # 命中下载缓存跳过的文件数
+    deduped: int = 0      # 内容去重丢弃的文件数
+    filtered: int = 0     # 按规则过滤跳过的文件数
+    failed: int = 0       # 下载失败的文件数
+    bytes_downloaded: int = 0  # 本次落盘总字节数
     elapsed: float = 0.0  # 该用户耗时(秒)
 
     def as_dict(self):
@@ -128,6 +133,11 @@ class ReportCollector(EventCollector):
             detail=event.detail,
             api_calls=event.api_calls,
             downloaded=event.downloaded,
+            cached=getattr(event, 'cached', 0),
+            deduped=getattr(event, 'deduped', 0),
+            filtered=getattr(event, 'filtered', 0),
+            failed=getattr(event, 'failed', 0),
+            bytes_downloaded=getattr(event, 'bytes_downloaded', 0),
             elapsed=event.elapsed,
         )
 

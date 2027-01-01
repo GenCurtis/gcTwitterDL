@@ -27,7 +27,8 @@ from tw_dl.logger import logger
 from tw_dl.dedup import DedupIndex
 from tw_dl.filters import VIDEO_REASON_PREFIX, filter_reason, media_video_shape, reason_label, rules_from_config
 from tw_dl import library
-from tw_dl.progress import MediaEvent, RunStats, UserEvent, emit
+from tw_dl.progress import (MediaEvent, RunStats, UserEvent, emit,
+                            format_stats_breakdown, is_video_filename)
 
 backup_stamp = 655028357000   # 1990-10-04
 
@@ -258,7 +259,6 @@ def get_download_url(_user_info, api):
 
         return _photo_lst
 
-    print(f'已下载图片/视频:{_user_info.count}')
     if not _user_info.start_label:
         # 上一页已越过目标时间范围的左边界(autoSync 起点 / time_range 起点)。时间线由新到旧,
         # 后面只会更旧 —— 不必再请求一页(曾在这里多烧 1 次 API:增量拉取常态是 1 页,等于配额翻倍)。
@@ -389,6 +389,12 @@ def download_control(_user_info, api, csv_file, md_file, cache_data, redo=None):
         st = _user_info.stats
         if status == 'done':
             st.downloaded += 1
+            if is_video_filename(filename):
+                st.downloaded_videos += 1
+            else:
+                st.downloaded_images += 1
+            if isinstance(detail, int) and not isinstance(detail, bool) and detail > 0:
+                st.bytes_downloaded += detail
         elif status == 'deduped':
             st.deduped += 1
         else:
@@ -455,6 +461,9 @@ def download_control(_user_info, api, csv_file, md_file, cache_data, redo=None):
                             # 缓存说下过了,但它所在的日期有坏文件:无视缓存重下(见 library.RedoPlan)
                             redo.forced += 1
                             todo.append(j)
+                        else:
+                            _user_info.stats.cached += 1
+                            logger.debug(f'缓存跳过: {_user_info.screen_name} {os.path.basename(j[1])}')
                     jobs = todo
                 failed = await download_many(api, jobs, config.max_concurrent_requests,
                                              pre_hook=md_pre_hook, post_hook=csv_post_hook, dedup=dedup,
@@ -469,7 +478,8 @@ def download_control(_user_info, api, csv_file, md_file, cache_data, redo=None):
                         day = day_by_file.get(f_name)
                         if day and (_user_info.retry_since is None or day < _user_info.retry_since):
                             _user_info.retry_since = day
-                _user_info.count += len(photo_lst)      # 更新计数
+                _user_info.count += len(photo_lst)      # 兼容保留:时间范围内解析到的媒体总数
+                print(f'进度: {format_stats_breakdown(_user_info.stats, kv_sep=" ", item_sep=" | ")}')
             return True
         finally:
             if cache_data and hasattr(cache_data, 'flush'):
@@ -575,6 +585,11 @@ def main(_user_info):
         emit(_user_info, UserEvent(screen_name=_user_info.screen_name, status=status,
                                    api_calls=_user_info.stats.api_calls,
                                    downloaded=_user_info.stats.downloaded,
+                                   cached=_user_info.stats.cached,
+                                   deduped=_user_info.stats.deduped,
+                                   filtered=_user_info.stats.filtered,
+                                   failed=_user_info.stats.failed,
+                                   bytes_downloaded=_user_info.stats.bytes_downloaded,
                                    elapsed=round(_user_info.stats.elapsed, 2)))
         return ok      # 返回值语义不变:bool = 本次是否完整完成
 
@@ -670,8 +685,8 @@ def main(_user_info):
                 logger.info(f'{_user_info.screen_name}: 重扫没有完整结束(或有下载失败),'
                             f'{len(redo.broken)} 个坏文件原样保留,下次重扫再处理')
         # main() 内已由 done() 统一以 api.call_count 覆盖,这里无需再写
-        logger.info(f'{_user_info.screen_name} 拉取结束: 结果={ok}, 媒体={_user_info.count}'
-                    + (f', 按规则过滤={_user_info.stats.filtered}' if _user_info.stats.filtered else ''))
+        logger.info(f'{_user_info.screen_name} 拉取结束: 结果={ok}, '
+                    f'{format_stats_breakdown(_user_info.stats, kv_sep="=", item_sep=", ")}')
         print(f'{_user_info.name}下载完成\n\n')
         return done(ok)
     except Exception as e:
@@ -682,6 +697,11 @@ def main(_user_info):
                                    detail=f'{type(e).__name__}: {e}',
                                    api_calls=_user_info.stats.api_calls,
                                    downloaded=_user_info.stats.downloaded,
+                                   cached=_user_info.stats.cached,
+                                   deduped=_user_info.stats.deduped,
+                                   filtered=_user_info.stats.filtered,
+                                   failed=_user_info.stats.failed,
+                                   bytes_downloaded=_user_info.stats.bytes_downloaded,
                                    elapsed=round(_user_info.stats.elapsed, 2)))
         raise
     finally:
@@ -699,6 +719,5 @@ if __name__ == '__main__':
         ui = User_info(i)     # 每个用户独立上下文,无需全局复位
         main(ui)
         _total.merge(ui.stats)
-    print(f'共耗时:{time.time()-_start}秒\n共调用{_total.api_calls}次API'
-          f'\n共下载{_total.completed}份图片/视频'
-          f'\n去重丢弃{_total.deduped}份,失败{_total.failed}份,按规则过滤{_total.filtered}份')
+    print(f'共耗时:{time.time()-_start:.1f}秒\n共调用{_total.api_calls}次API'
+          f'\n汇总: {format_stats_breakdown(_total, kv_sep=" ", item_sep=" / ", download_unit=" 份", always_show_all=True)}')

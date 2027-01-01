@@ -1414,3 +1414,71 @@ def test_structure_error_includes_graphql_errors_summary(env, capsys):
     assert ui.last_error == 'structure'
     out = capsys.readouterr().out
     assert 'timeline_v2' in out and 'code=999: Future X access error' in out
+
+
+def test_console_and_log_report_detailed_breakdown_with_cache(env, monkeypatch, capsys, caplog):
+    # 第一轮真实落盘(图片+视频),第二轮命中缓存:控制台与日志必须拆开展示新下载与缓存跳过,
+    # 不再打印误导性的「已下载图片/视频:0」或把缓存跳过混进「媒体=2」
+    import logging
+    caplog.set_level(logging.DEBUG, logger='gcTwitterDL')
+    monkeypatch.setattr(M.config, 'down_log', True)
+    monkeypatch.setattr(M.config, 'has_video', True)
+
+    def _mixed_page():
+        img_entry = {
+            'entryId': 'tweet-101',
+            'item': {'itemContent': {'tweet_results': {'result': {
+                'rest_id': '101',
+                'legacy': {
+                    'created_at': 'Wed Jan 01 10:00:00 +0000 2025',
+                    'favorite_count': 1, 'retweet_count': 0, 'reply_count': 0, 'full_text': 'pic',
+                    'extended_entities': {'media': [{
+                        'type': 'photo',
+                        'expanded_url': 'https://x.com/u1/status/101/photo/1',
+                        'media_url_https': 'https://pbs.twimg.com/media/pic101.jpg',
+                    }]},
+                },
+            }}}},
+        }
+        vid_entry = {
+            'entryId': 'tweet-102',
+            'item': {'itemContent': {'tweet_results': {'result': {
+                'rest_id': '102',
+                'legacy': {
+                    'created_at': 'Wed Jan 01 11:00:00 +0000 2025',
+                    'favorite_count': 2, 'retweet_count': 0, 'reply_count': 0, 'full_text': 'vid',
+                    'extended_entities': {'media': [{
+                        'type': 'video',
+                        'expanded_url': 'https://x.com/u1/status/102/video/1',
+                        'video_info': {'variants': [{'bitrate': 832000, 'url': 'https://video.twimg.com/vid102.mp4'}]},
+                    }]},
+                },
+            }}}},
+        }
+        return {'data': {'user': {'result': {'timeline_v2': {'timeline': {'instructions': [
+            {'type': 'TimelineAddEntries', 'entries': [
+                {'entryId': 'timeline-module-1', 'content': {'items': [img_entry, vid_entry]}},
+                {'entryId': 'cursor-bottom-1', 'content': {'value': 'c1'}},
+            ]},
+        ]}}}}}}
+
+    PAGE_Q.extend([_info(), _mixed_page(), _page_end()])
+    ui1 = User_info('u1')
+    assert M.main(ui1) is True
+    out1 = capsys.readouterr().out
+    assert '已下载图片/视频:0' not in out1
+    assert '进度: 新下载 2(1图 1视频,' in out1
+    assert ui1.stats.downloaded == 2 and ui1.stats.downloaded_images == 1 and ui1.stats.downloaded_videos == 1
+    assert ui1.stats.bytes_downloaded > 0 and ui1.stats.cached == 0
+    assert any('u1 拉取结束: 结果=True, 新下载=2(1图 1视频,' in r.message for r in caplog.records)
+
+    # 第二轮重跑:同一页 2 条全命中缓存
+    caplog.clear()
+    PAGE_Q.extend([_info(), _mixed_page(), _page_end()])
+    ui2 = User_info('u1')
+    assert M.main(ui2) is True
+    out2 = capsys.readouterr().out
+    assert '进度: 新下载 0 | 缓存跳过 2' in out2
+    assert ui2.stats.downloaded == 0 and ui2.stats.cached == 2
+    assert any('u1 拉取结束: 结果=True, 新下载=0, 缓存跳过=2' in r.message for r in caplog.records)
+    assert sum(1 for r in caplog.records if '缓存跳过: u1' in r.message) == 2

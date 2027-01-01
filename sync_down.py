@@ -41,7 +41,7 @@ from tw_dl.config import config
 from tw_dl.api import TwitterAPI, RateLimitError, AuthError, TwitterAPIError, format_graphql_errors
 from tw_dl.cache import DownloadCache
 from tw_dl import state as tw_state
-from tw_dl.progress import RunEvent, UserEvent
+from tw_dl.progress import RunEvent, UserEvent, format_stats_breakdown
 from tw_dl.sync_report import ReportCollector, SyncReport, UserOutcome
 from tw_dl import originals
 from tw_dl.dedup import DedupSession, prune_index, reconcile_index, is_media_file, file_md5
@@ -752,6 +752,9 @@ def sync(users=None, force=False):
                         screen_name=user, status='done',
                         detail=f'{ui.transient_failures} 个文件瞬时下载失败,保留基线待下次自动补拉',
                         api_calls=ui.stats.api_calls, downloaded=ui.stats.downloaded,
+                        cached=ui.stats.cached, deduped=ui.stats.deduped,
+                        filtered=ui.stats.filtered, failed=ui.stats.failed,
+                        bytes_downloaded=ui.stats.bytes_downloaded,
                         elapsed=round(ui.stats.elapsed, 2)))
                 else:
                     # 无论是否拿到基线都发一条终态事件(带配额/下载数),
@@ -761,6 +764,9 @@ def sync(users=None, force=False):
                         detail=('已建基线' if latest is not None
                                 else '已拉取但侦测器给不出媒体 ID,未记录基线'),
                         api_calls=ui.stats.api_calls, downloaded=ui.stats.downloaded,
+                        cached=ui.stats.cached, deduped=ui.stats.deduped,
+                        filtered=ui.stats.filtered, failed=ui.stats.failed,
+                        bytes_downloaded=ui.stats.bytes_downloaded,
                         elapsed=round(ui.stats.elapsed, 2)))
                     if latest is not None:
                         report.baselined.append(user)   # 状态真正前进(拿到基线)
@@ -822,8 +828,9 @@ def sync(users=None, force=False):
     if report.aborted:
         print(f'因 {report.abort_reason} 提前退出,本轮未处理 {len(report.pending)} 个用户')
     print(f'==== 增量拉取结束:建基线 {len(report.baselined)} / 跳过 {len(report.skipped)} / '
-          f'封号注销 {len(report.inactive)} / 失败 {len(report.failed)} / 未处理 {len(report.pending)},'
-          f'API {report.stats.api_calls} 次,下载 {report.stats.completed} 份 ====')
+          f'封号注销 {len(report.inactive)} / 失败 {len(report.failed)} / 未处理 {len(report.pending)}, '
+          f'API {report.stats.api_calls} 次, '
+          f'{format_stats_breakdown(report.stats, kv_sep=" ", item_sep=" / ", download_unit=" 份", always_show_all=True)} ====')
     return report
 
 
